@@ -10,6 +10,9 @@
 // (InteractionKit grab) and drops it on its ghost, or pinches Done.
 
 import {Interactable} from "InteractionKit.lspkg/Components/Interaction/Interactable/Interactable"
+import {TargetingMode} from "InteractionKit.lspkg/Core/Interactor/Interactor"
+import {InteractorEvent} from "InteractionKit.lspkg/Core/Interactor/InteractorEvent"
+import {HandInputData} from "InteractionKit.lspkg/Providers/HandInputData/HandInputData"
 import {InteractableManipulation} from "InteractionKit.lspkg/Components/Interaction/InteractableManipulation/InteractableManipulation"
 import {Button} from "UIKit.lspkg/Scripts/Components/Button/Button"
 import {System3} from "UIKit.lspkg/Scripts/Themes/System-3.0/System3"
@@ -38,16 +41,20 @@ const PLACE_MAX_DIST = 110
 const MAT_W = 80
 const MAT_D = 60
 const MAT_T = 0.4
-const BUILD_POS = new vec3(10, MAT_T / 2, 0)    // build sits right of centre; tray on the left
-// Compact parts rack behind-left of the build, 12 cm up, yawed toward the user. Being farther
-// away than the build it costs little view angle; it shows left of and through the open table
-// frame (only a 2 cm top and 4 cm legs sit in front of it). Boards lean back toward the user.
-const TRAY_POS = new vec3(-13, 12, -50)
-const TRAY_YAW_DEG = 10
+const BUILD_POS = new vec3(8, MAT_T / 2, 0)     // build sits right of centre; tray on the left
+// Parts rack behind-left of the build, 12 cm up. Being farther away than the build it costs
+// little view angle; it shows left of and through the open table frame. Laid out so that, from
+// the user's eye, the centre of every part still in the rack is unobstructed (a ray grab or a
+// pinch lands on it): tabletop standing at the back, shelf standing back-right (seen through the
+// frame), four legs upright in a spaced row in front-left of the tabletop, bolts in front.
+// Boards lean back toward the user.
+const TRAY_POS = new vec3(-14, 12, -52)
+const TRAY_YAW_DEG = 0
 const BOARD_LEAN_DEG = 10
-const TRAY_W = 48
-const TRAY_D = 46
-const TRAY_DZ = 9                               // plate centre offset toward the user
+const TRAY_W = 70
+const TRAY_D = 40
+const TRAY_DX = 10                              // plate centre offset to the right
+const TRAY_DZ = 7                               // plate centre offset toward the user
 const CARD_POS = new vec3(0, 60, -30) // above and behind the build, clear of the rack
 const CARD_W = 34
 const CARD_H = 11
@@ -67,6 +74,7 @@ const SNAP_DEPTH_CM = 45      // how far BEYOND the ghost (along the ray) still 
 
 const GHOST_PERIOD = 1.2
 const HINT_SECONDS = 2.0
+const DONE_COOLDOWN_S = 0.4   // a second Done press inside this window is ignored
 
 const WOOD = new vec4(0.95, 0.80, 0.56, 1)
 const METAL = new vec4(0.85, 0.87, 0.92, 1)
@@ -104,6 +112,7 @@ interface Part {
   slotPos: vec3
   slotRot: quat
   interactable: Interactable
+  collider: ColliderComponent
   manip: InteractableManipulation
   placed: boolean
   held: boolean
@@ -421,6 +430,11 @@ export class FlatpackController extends BaseScriptComponent {
   private wrongHeld: Part | null = null   // the hint stays up while a wrong part is held
   private clickCount = 0
   private lastClickStep = -1
+  private lastDoneAt = -1e9
+  private committing = false
+  private donePressStart = 0      // clock when the current Done press began
+  private donePressPoke = false   // that press came from fingertip contact (Poke)
+  private lastPinchAt = -1e9      // clock of the latest hand pinch-down   // a part is flying in; its step has not advanced yet
   private ghostScale = 1
 
   onAwake(): void {
@@ -523,24 +537,22 @@ export class FlatpackController extends BaseScriptComponent {
     this.tray = obj(this.matRoot, "FP_Tray", TRAY_POS, quat.fromEulerAngles(0, deg(TRAY_YAW_DEG), 0))
     const plate = obj(this.tray, "FP_TrayPlate")
     const g = new Geo()
-    g.box(new vec3(0, 0, TRAY_DZ), TRAY_W, 1, TRAY_D, MAT_FILL, true)
-    g.outline(new vec3(0, 0.6, TRAY_DZ), TRAY_W, TRAY_D, 0.6, EDGE)
+    g.box(new vec3(TRAY_DX, 0, TRAY_DZ), TRAY_W, 1, TRAY_D, MAT_FILL, true)
+    g.outline(new vec3(TRAY_DX, 0.6, TRAY_DZ), TRAY_W, TRAY_D, 0.6, EDGE)
     visual(plate, g.mesh(), this.matSurfaceMat)
 
-    // Boards stand at the back leaning toward the user, the shelf in front and offset right so
-    // the tabletop shows on the left and above it (both stay grabbable).
+    // Tabletop at the back; shelf back-right, its left edge clear of the tabletop's centre.
     const lean = deg(BOARD_LEAN_DEG)
     const boardR = quat.fromEulerAngles(deg(90) - lean, 0, 0)
     const boardY = (w: number) => 0.7 + (w / 2) * Math.cos(lean)
-    this.addPart("top", "top", new vec3(-1, boardY(TOP.w), -7), boardR, new vec3(TOP.w, TOP.t + 2, TOP.w))
-    this.addPart("shelf", "shelf", new vec3(7, boardY(SHELF.w), -2), boardR,
+    this.addPart("top", "top", new vec3(4, boardY(TOP.w), -7), boardR, new vec3(TOP.w, TOP.t + 2, TOP.w))
+    this.addPart("shelf", "shelf", new vec3(26, boardY(SHELF.w), -1), boardR,
       new vec3(SHELF.w, SHELF.t + 2, SHELF.w))
-    // Legs lie side by side at the boards' feet, bolts in front.
-    const layR = quat.fromEulerAngles(0, 0, deg(90))
-    ;[4.5, 10, 15.5, 21].forEach((z, i) =>
-      this.addPart(`leg${i + 1}`, "leg", new vec3(0, 0.5 + LEG.w / 2, z), layR,
+    // Legs stand upright 6 cm apart, left of the tabletop's centre, so none hides another.
+    ;[-19, -13, -7, -1].forEach((x, i) =>
+      this.addPart(`leg${i + 1}`, "leg", new vec3(x, 0.5 + LEG.h / 2, 8), Q0,
         new vec3(LEG.w + 1.5, LEG.h, LEG.w + 1.5)))
-    this.addPart("bolts", "bolts", new vec3(0, 1.5, 28), Q0, new vec3(14, 4, 9))
+    this.addPart("bolts", "bolts", new vec3(-10, 1.5, 20), Q0, new vec3(14, 4, 9))
   }
 
   private addPart(name: string, type: PartType, pos: vec3, rot: quat, colliderSize: vec3): void {
@@ -552,13 +564,13 @@ export class FlatpackController extends BaseScriptComponent {
     } else {
       visuals.push(visual(vis, partGeo(type, WOOD).mesh(), PART_MAT))
     }
-    boxCollider(so, colliderSize)
+    const collider = boxCollider(so, colliderSize)
     const interactable = so.createComponent(Interactable.getTypeName()) as Interactable
     const manip = so.createComponent(InteractableManipulation.getTypeName()) as InteractableManipulation
     manip.setCanTranslate(true)
     manip.setCanRotate(false)
     manip.setCanScale(false)
-    this.parts.push({name, type, so, visuals, slotPos: pos, slotRot: rot, interactable, manip,
+    this.parts.push({name, type, so, visuals, slotPos: pos, slotRot: rot, interactable, manip, collider,
       placed: false, held: false})
   }
 
@@ -580,7 +592,30 @@ export class FlatpackController extends BaseScriptComponent {
     b.size = new vec3(DONE_D, DONE_D, 1)
     const lbl = obj(this.doneBtn, "Label", new vec3(0, 0, 0.6))
     txt(lbl, "Done", 100, DONE_D, 3, WHITE, 700)
-    b.onTriggerUp.add(() => this.pressDone())
+    // Done takes pinches. A fingertip resting on the button (e.g. hovering it before pinching)
+    // completes a near-field poke press with no pinch, and the pinch that follows is a second
+    // press: one gesture advanced two steps. So a poke-mode press only counts if a hand pinched
+    // during it; ray (Indirect) and Direct pinches always count.
+    // The Interactable exists only once the button has initialized (replay event: it also fires
+    // if initialization already happened).
+    b.onInitialized.add(() => {
+      const bi = this.doneBtn.getComponent(Interactable.getTypeName()) as Interactable
+      if (!bi) return
+      bi.onTriggerStart.add((e: InteractorEvent) => {
+        this.donePressStart = this.clock
+        this.donePressPoke = !!e.interactor && e.interactor.activeTargetingMode === TargetingMode.Poke
+      })
+    })
+    try {
+      const hands = HandInputData.getInstance()
+      for (const h of ["left", "right"] as const) hands.getHand(h).onPinchDown.add(() => (this.lastPinchAt = this.clock))
+    } catch (e) {
+      // No hand tracking (e.g. mouse-only preview): poke presses then never count; rays still do.
+    }
+    b.onTriggerUp.add(() => {
+      if (this.donePressPoke && this.lastPinchAt < this.donePressStart) return
+      this.pressDone()
+    })
     this.card.enabled = false
   }
 
@@ -646,6 +681,10 @@ export class FlatpackController extends BaseScriptComponent {
   /** The Done button: completes the current step with the next correct part. */
   pressDone(): void {
     if (!this.placed || this.step >= STEPS.length) return
+    // One press = one step: ignore repeats inside the cooldown and while the previous part is
+    // still flying in (its step has not advanced, so a second press would place another part).
+    if (this.committing || this.clock - this.lastDoneAt < DONE_COOLDOWN_S) return
+    this.lastDoneAt = this.clock
     const s = STEPS[this.step]
     const part = this.parts.find((p) => !p.placed && p.type === s.type && !p.held) ??
       this.parts.find((p) => !p.placed && p.type === s.type)
@@ -712,13 +751,23 @@ export class FlatpackController extends BaseScriptComponent {
     p.placed = true
     p.interactable.enabled = false
     p.manip.enabled = false
+    // Placed parts are not interactive: drop the collider so it never blocks a grab of a part
+    // still in the rack behind the table.
+    p.collider.enabled = false
     p.so.setParentPreserveWorldTransform(this.buildRoot)
     if (p.type === "bolts") {
       // Swap bolt layout: lying in the tray -> vertical through the shelf corners.
       p.visuals[0].mesh = partGeo("bolts", METAL, BOLT_BUILD, Q0).mesh()
     }
     this.hideMistake()
-    const finish = () => this.advance(stepIndex, s)
+    this.committing = true
+    const finish = () => {
+      this.committing = false
+      // The cooldown restarts when the step actually advances, so a repeat press that lands just
+      // after the fly-in (slow frames) is still ignored.
+      this.lastDoneAt = this.clock
+      this.advance(stepIndex, s)
+    }
     if (animate) {
       const t = p.so.getTransform()
       this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: s.pos, fromR: t.getLocalRotation(),
@@ -769,14 +818,16 @@ export class FlatpackController extends BaseScriptComponent {
     const a = inv.multiplyPoint(part.so.getTransform().getWorldPosition())
     const b = inv.multiplyPoint(this.ghosts[this.step].getTransform().getWorldPosition())
     // Start just above the slot, end just above the ghost, arc up between them.
-    const p0 = a.add(new vec3(0, 6, 0))
+    // Legs stand upright in the rack: start on the leg's user-facing side so the arc stays in view.
+    const p0 = a.add(part.type === "leg" ? new vec3(0, 4, LEG.w / 2 + 2) : new vec3(0, 6, 0))
     const p2 = b.add(new vec3(0, s.type === "leg" ? LEG.h / 2 + 4 : 5, 0))
     // Arc up, and bow sideways (to the user's left) so the path still reads when the part
     // travels toward the user (e.g. rack at the back -> a front leg corner).
     const flat = new vec3(p2.x - p0.x, 0, p2.z - p0.z)
     let side = flat.length > 0.01 ? new vec3(-flat.z, 0, flat.x).normalize() : new vec3(-1, 0, 0)
     if (side.x > 0) side = side.uniformScale(-1)
-    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, 22, 0)).add(side.uniformScale(12))
+    const lift = part.type === "leg" ? 8 : 22
+    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, lift, 0)).add(side.uniformScale(12))
     const pts: vec3[] = []
     const N = 20
     for (let i = 0; i <= N; i++) {
@@ -984,6 +1035,7 @@ export class FlatpackController extends BaseScriptComponent {
   getTrayInMatFrame(): vec3 {
     return this.matRoot.getTransform().getInvertedWorldTransform().multiplyPoint(this.getTrayWorldPosition())
   }
+
 
   getCameraWorldPosition(): vec3 {
     return this.cam.getTransform().getWorldPosition()

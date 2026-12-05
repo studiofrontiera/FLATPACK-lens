@@ -25,8 +25,8 @@ export class FlatpackLeafInteractor extends DefaultLeafInteractor {
     const btn = findInteractablesByName("FP_DoneButton", undefined, true)[0]
     if (!btn) throw new Error("FP_DoneButton interactable not found or not enabled")
     await this.trigger(btn)
-    // Done flies the part in over 0.45 s before the step advances.
-    await sleep(800)
+    // Done flies the part in over 0.45 s, then ignores presses for 0.4 s after the step advances.
+    await sleep(1200)
   }
 
   /**
