@@ -13,3 +13,8 @@ Cache/
 Workspaces/
 *.esproj.*.lock
 Thumbs.db
+
+# Added by Lens Studio (LEAF plugin)
+leaf_plugin_settings.json
+build-logs/
+.clad/

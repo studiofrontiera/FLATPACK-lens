@@ -2,7 +2,7 @@
 
 A hands-free flat-pack furniture assembly guide for SPECS, Snap's AR glasses. Entry for Devpost "Learn AR with SPECS", Round 2.
 
-> Status: work in progress. The design brief is drafted (`devpost/design-brief.md`); the Lens Studio build has not started yet.
+> Status: working in Lens Studio 5.25.1 Interactive Preview. All 6 LEAF scenarios pass.
 
 ## What it does
 You place a virtual work surface with a pinch. A parts tray floats at its left. For each of 7 steps, a translucent glowing "ghost" of the next part pulses at its exact target pose on the build, with an arrow from the tray. A short card (max 8 words, "Step 3/7") says what to do. Pinch **Done**, or drop the right part on its ghost, and a spatial click plays at the target and the next step appears. Grab the wrong part and a hint tells you which one you need. After the last step you see the assembled side table, a calm completion message and your total time.
@@ -18,8 +18,29 @@ Furniture retailers and their customers. Paper manuals make people translate 2D 
 ## Disclosure
 This project was planned and built with an AI coding agent (Claude Code with Snap's CLAD plugin). The author directed the concept and design decisions and reviewed the result. Lens Studio templates, Spectacles Interaction Kit and UI Kit are Snap's pre-existing assets, used under their own terms.
 
+## Tests (LEAF, in preview)
+| Scenario | Result |
+|---|---|
+| flatpack-surface-placement | pass |
+| flatpack-step-advance-done | pass |
+| flatpack-step-advance-correct-part | pass |
+| flatpack-ghost-at-target | pass |
+| flatpack-wrong-part-mistake | pass |
+| flatpack-completion-total-time | pass |
+
+Not covered by tests: whether the click and error sounds actually play, the arrow's start and end points (checked in screenshots), and hand reach ("feel unproven").
+
+## Screenshots
+See `media/`: placement, step 1, step 4 ghost + arrow, mistake hint, completion.
+
+## Known limitations
+- The mat is placed on a fixed virtual floor plane (no real surface detection in the preview).
+- At real scale the tray and the build are wider than one SPECS view, so you turn your head between them.
+- Parts snap when they line up with the ghost from the user's view (within 15 cm), because far-field pinch can't control depth precisely.
+- Step 7 grabs the four bolts as one pack.
+
 ## What we learned
-_To be filled in after the build._
+_To be written by the author._
 
 ## Run it
 Open the project in Lens Studio 5.25+, choose Interactive Preview, click to pinch, WASD/Q/E to move.
