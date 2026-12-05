@@ -40,7 +40,11 @@ See `media/`: placement, step 1, step 4 ghost + arrow, mistake hint, completion.
 - Step 7 grabs the four bolts as one pack.
 
 ## What we learned
-_To be written by the author._
+- The design decisions mattered more than the code. The agent built what the brief described, so where each thing lives, when it shows and how big the targets are had to be decided first, in centimetres.
+- Real scale is unforgiving. SPECS' narrow field of view (~32° wide) forced the parts tray close to the build; the brief's small instruction card was unreadable at 1 m and had to grow.
+- Far-field pinch can't control depth well, so "drop the part on its ghost" works by lining it up from the user's eye rather than exact 3D contact.
+- LEAF tests turned the done criteria into something re-checkable after every change, which made iterating with an agent safe.
+- What's still unproven without glasses: comfort over a 10-minute assembly, real hand tracking with real parts, and real part recognition.
 
 ## Run it
 Open the project in Lens Studio 5.25+, choose Interactive Preview, click to pinch, WASD/Q/E to move.

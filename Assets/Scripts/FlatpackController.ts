@@ -28,26 +28,32 @@ const ERROR_SFX = requireAsset("../Audio/error.wav") as AudioTrackAsset
 // surface is a virtual plane SURFACE_DROP_CM below the eyes (user kneeling at a
 // floor / low table). The reticle sits where the gaze meets that plane.
 const SURFACE_DROP_CM = 50
-const PLACE_DEFAULT_DIST = 70
-const PLACE_MIN_DIST = 40
-const PLACE_MAX_DIST = 95
+// The finished table is 40 x 47 cm at real scale: it alone spans ~27 deg at 1.1 m. The surface
+// lands ~1.1 m out so the build AND the tray fit one Specs field of view (~32 x 37 deg).
+const PLACE_DEFAULT_DIST = 100
+const PLACE_MIN_DIST = 70
+const PLACE_MAX_DIST = 110
 
 // ─── Work surface + layout (mat-local: +Z toward the user, +X user's right) ──
 const MAT_W = 80
 const MAT_D = 60
 const MAT_T = 0.4
-const BUILD_POS = new vec3(14, MAT_T / 2, 0)    // build sits right of centre; tray on the left
-const TRAY_POS = new vec3(-46, 15, 6)           // left edge of the mat, 15 cm up
-const TRAY_TILT_DEG = 30                        // tilted toward the user
-const TRAY_W = 52
-const TRAY_D = 44
-const CARD_POS = new vec3(0, 56, -30) // above and behind the build
+const BUILD_POS = new vec3(10, MAT_T / 2, 0)    // build sits right of centre; tray on the left
+// Compact parts rack behind-left of the build, 12 cm up, yawed toward the user. Being farther
+// away than the build it costs little view angle; it shows left of and through the open table
+// frame (only a 2 cm top and 4 cm legs sit in front of it). Boards lean back toward the user.
+const TRAY_POS = new vec3(-13, 12, -50)
+const TRAY_YAW_DEG = 10
+const BOARD_LEAN_DEG = 10
+const TRAY_W = 48
+const TRAY_D = 46
+const TRAY_DZ = 9                               // plate centre offset toward the user
+const CARD_POS = new vec3(0, 60, -30) // above and behind the build, clear of the rack
 const CARD_W = 34
 const CARD_H = 11
 const DONE_D = 8
-// Mistake hint floats just above the tray: that is where the user is looking when they pick
-// up the wrong part.
-const HINT_POS = new vec3(-28, 50, 8)
+// Mistake hint overlays the instruction card (always in view, never occluded by parts).
+const HINT_POS = CARD_POS.add(new vec3(0, 0, 1.5))
 
 // ─── Parts (real scale, cm) ─────────────────────────────────────────────────
 const TOP = {w: 40, t: 2}
@@ -69,6 +75,16 @@ const GHOST_FILL = new vec4(0.06, 0.24, 0.30, 1)
 const WHITE = new vec4(1, 1, 1, 1)
 const DIM_CYAN = new vec4(0.55, 0.95, 1, 1)
 const AMBER = new vec4(1, 0.72, 0.25, 1)
+// One light palette for the additive display: cyan accents, white/pale-cyan text, amber only for
+// mistakes. Fills stay dim (additive: they read as a faint tint, never as solid dark blocks).
+const EDGE = new vec4(0.2, 0.72, 0.88, 1)
+const MAT_FILL = new vec4(0.04, 0.10, 0.12, 1)
+const PLATE = new vec4(0.10, 0.16, 0.19, 1)
+const PLATE_WARN = new vec4(0.22, 0.13, 0.04, 1)
+const GHOST_FADE_S = 0.35
+const ARROW_FADE_S = 0.3
+const POP_S = 0.28
+const POP_AMOUNT = 0.07
 const LIGHT_DIR = new vec3(0.35, 1, 0.55).normalize()
 
 type PartType = "top" | "leg" | "shelf" | "bolts"
@@ -383,7 +399,11 @@ export class FlatpackController extends BaseScriptComponent {
   private clickAudio!: AudioComponent
   private errorAudio!: AudioComponent
 
-  private ghostMat!: Material
+  private ghostMat!: Material          // flash material for the correct tray part
+  private ghostMats: Material[] = []    // one per ghost so one can fade out while the next fades in
+  private ghostAlpha: number[] = []
+  private arrowAlpha = 0
+  private pops: {so: SceneObject, t: number}[] = []
   private arrowMat!: Material
   private matSurfaceMat!: Material
 
@@ -422,7 +442,6 @@ export class FlatpackController extends BaseScriptComponent {
 
     this.createEvent("OnStartEvent").bind(() => this.bindInteractions())
     this.createEvent("UpdateEvent").bind(() => this.update(getDeltaTime()))
-    print("[FLATPACK] ready: look at your work surface and pinch to place")
   }
 
   // ─── Construction ───────────────────────────────────────────────────────
@@ -441,7 +460,7 @@ export class FlatpackController extends BaseScriptComponent {
     const g = new Geo()
     g.ring(vec3.zero(), 5, 7, CYAN)
     g.ring(vec3.zero(), 0, 1.2, CYAN)
-    g.outline(vec3.zero(), MAT_W, MAT_D, 0.8, new vec4(0.2, 0.75, 0.9, 1))
+    g.outline(vec3.zero(), MAT_W, MAT_D, 0.8, EDGE)
     visual(this.reticle, g.mesh(), this.matSurfaceMat)
     // The whole mat footprint is the pinch target: big and easy to hit.
     boxCollider(this.reticle, new vec3(MAT_W, 4, MAT_D))
@@ -458,8 +477,8 @@ export class FlatpackController extends BaseScriptComponent {
     // Work mat: translucent glow on an additive display (dim fill + bright edge).
     const mat = obj(this.matRoot, "FP_Mat")
     const g = new Geo()
-    g.box(vec3.zero(), MAT_W, MAT_T, MAT_D, new vec4(0.04, 0.10, 0.12, 1), true)
-    g.outline(new vec3(0, MAT_T / 2 + 0.1, 0), MAT_W, MAT_D, 0.6, new vec4(0.2, 0.7, 0.85, 1))
+    g.box(vec3.zero(), MAT_W, MAT_T, MAT_D, MAT_FILL, true)
+    g.outline(new vec3(0, MAT_T / 2 + 0.1, 0), MAT_W, MAT_D, 0.6, EDGE)
     visual(mat, g.mesh(), this.matSurfaceMat)
 
     this.buildRoot = obj(this.matRoot, "FP_Build", BUILD_POS)
@@ -489,32 +508,39 @@ export class FlatpackController extends BaseScriptComponent {
   private buildGhosts(): void {
     STEPS.forEach((s, i) => {
       const gso = obj(this.ghostRoot, `FP_Ghost_${i + 1}_${s.type}`, s.pos, s.rot)
-      visual(gso, ghostGeo(s.type).mesh(), this.ghostMat)
+      const m = GLOW_MAT.clone()
+      m.mainPass.blendMode = BlendMode.Add
+      m.mainPass.baseColor = new vec4(0, 0, 0, 1)
+      visual(gso, ghostGeo(s.type).mesh(), m)
       gso.enabled = false
       this.ghosts.push(gso)
+      this.ghostMats.push(m)
+      this.ghostAlpha.push(0)
     })
   }
 
   private buildTray(): void {
-    this.tray = obj(this.matRoot, "FP_Tray", TRAY_POS, quat.fromEulerAngles(deg(TRAY_TILT_DEG), 0, 0))
+    this.tray = obj(this.matRoot, "FP_Tray", TRAY_POS, quat.fromEulerAngles(0, deg(TRAY_YAW_DEG), 0))
     const plate = obj(this.tray, "FP_TrayPlate")
     const g = new Geo()
-    g.box(vec3.zero(), TRAY_W, 1, TRAY_D, new vec4(0.05, 0.12, 0.15, 1), true)
-    g.outline(new vec3(0, 0.6, 0), TRAY_W, TRAY_D, 0.6, new vec4(0.2, 0.7, 0.85, 1))
+    g.box(new vec3(0, 0, TRAY_DZ), TRAY_W, 1, TRAY_D, MAT_FILL, true)
+    g.outline(new vec3(0, 0.6, TRAY_DZ), TRAY_W, TRAY_D, 0.6, EDGE)
     visual(plate, g.mesh(), this.matSurfaceMat)
 
-    const layR = quat.fromEulerAngles(0, 0, deg(90))     // legs lie along X
-    // Panels stand upright in the back rack: counter the tray tilt so they don't lean forward.
-    const panelR = quat.fromEulerAngles(deg(90 - TRAY_TILT_DEG), 0, 0)
-    // Panels at the back (top behind, shelf in front, offset so both stay grabbable).
-    this.addPart("top", "top", new vec3(-6, 0.5 + TOP.w / 2, -19), panelR,
-      new vec3(TOP.w, TOP.t + 2, TOP.w))
-    this.addPart("shelf", "shelf", new vec3(8, 0.5 + SHELF.w / 2, -15.5), panelR,
+    // Boards stand at the back leaning toward the user, the shelf in front and offset right so
+    // the tabletop shows on the left and above it (both stay grabbable).
+    const lean = deg(BOARD_LEAN_DEG)
+    const boardR = quat.fromEulerAngles(deg(90) - lean, 0, 0)
+    const boardY = (w: number) => 0.7 + (w / 2) * Math.cos(lean)
+    this.addPart("top", "top", new vec3(-1, boardY(TOP.w), -7), boardR, new vec3(TOP.w, TOP.t + 2, TOP.w))
+    this.addPart("shelf", "shelf", new vec3(7, boardY(SHELF.w), -2), boardR,
       new vec3(SHELF.w, SHELF.t + 2, SHELF.w))
-    ;[-11, -5, 1, 7].forEach((z, i) =>
+    // Legs lie side by side at the boards' feet, bolts in front.
+    const layR = quat.fromEulerAngles(0, 0, deg(90))
+    ;[4.5, 10, 15.5, 21].forEach((z, i) =>
       this.addPart(`leg${i + 1}`, "leg", new vec3(0, 0.5 + LEG.w / 2, z), layR,
         new vec3(LEG.w + 1.5, LEG.h, LEG.w + 1.5)))
-    this.addPart("bolts", "bolts", new vec3(0, 1.5, 15), Q0, new vec3(14, 4, 9))
+    this.addPart("bolts", "bolts", new vec3(0, 1.5, 28), Q0, new vec3(14, 4, 9))
   }
 
   private addPart(name: string, type: PartType, pos: vec3, rot: quat, colliderSize: vec3): void {
@@ -542,7 +568,7 @@ export class FlatpackController extends BaseScriptComponent {
     const plate = this.card.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
     plate.size = new vec2(CARD_W, CARD_H)
     plate.cornerRadius = 1.2
-    plate.backgroundColor = new vec4(0.1, 0.12, 0.14, 1)
+    plate.backgroundColor = PLATE
     const counter = obj(this.card, "FP_Counter", new vec3(0, CARD_H / 2 - 2, 0.6))
     this.counterText = txt(counter, "Step 1/7", 80, CARD_W - 3, 2.6, DIM_CYAN, 600)
     const instr = obj(this.card, "FP_Instruction", new vec3(0, -1.2, 0.6))
@@ -562,21 +588,21 @@ export class FlatpackController extends BaseScriptComponent {
     this.hint = obj(this.matRoot, "FP_MistakeHint", HINT_POS)
     this.hint.createComponent("Component.Canvas")
     const plate = this.hint.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
-    plate.size = new vec2(CARD_W, 6)
+    plate.size = new vec2(CARD_W, CARD_H)
     plate.cornerRadius = 1.2
-    plate.backgroundColor = new vec4(0.16, 0.09, 0.03, 1)
+    plate.backgroundColor = PLATE_WARN
     const t = obj(this.hint, "FP_MistakeText", new vec3(0, 0, 0.6))
     this.hintText = txt(t, "", 90, CARD_W - 2, 4, AMBER, 700)
     this.hint.enabled = false
   }
 
   private buildCompletion(): void {
-    this.completeCard = obj(this.matRoot, "FP_CompletionCard", CARD_POS.add(new vec3(0, 4, 0)))
+    this.completeCard = obj(this.matRoot, "FP_CompletionCard", CARD_POS.add(new vec3(0, 1, 0)))
     this.completeCard.createComponent("Component.Canvas")
     const plate = this.completeCard.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
     plate.size = new vec2(CARD_W, 13)
     plate.cornerRadius = 1.5
-    plate.backgroundColor = new vec4(0.06, 0.12, 0.10, 1)
+    plate.backgroundColor = PLATE
     txt(obj(this.completeCard, "FP_CompleteTitle", new vec3(0, 2.5, 0.6)), "Table assembled", 130, CARD_W - 2, 4,
       WHITE, 700)
     this.completeTime = txt(obj(this.completeCard, "FP_CompleteTime", new vec3(0, -2.8, 0.6)), "Total time 00:00",
@@ -615,7 +641,6 @@ export class FlatpackController extends BaseScriptComponent {
     this.startTime = this.clock
     this.step = 0
     this.showStep()
-    print(`[FLATPACK] surface placed at ${pos.toString()}`)
   }
 
   /** The Done button: completes the current step with the next correct part. */
@@ -630,7 +655,6 @@ export class FlatpackController extends BaseScriptComponent {
 
   private onGrab(p: Part): void {
     p.held = true
-    print(`[FLATPACK] grab ${p.name}`)
     if (!this.placed || p.placed || this.step >= STEPS.length) return
     const expected = STEPS[this.step].type
     if (p.type !== expected) {
@@ -654,7 +678,6 @@ export class FlatpackController extends BaseScriptComponent {
       const off = ghostW.sub(pw)
       const along = off.dot(ray)
       const perp = off.sub(ray.uniformScale(along)).length
-      print(`[FLATPACK] release ${p.name} perp=${perp.toFixed(1)} depth=${along.toFixed(1)}`)
       // along > 0: the part is between the eye and the ghost (held up in front of it).
       if (perp <= SNAP_CM && along >= -SNAP_DEPTH_CM) {
         this.commitPart(p, false)
@@ -705,8 +728,7 @@ export class FlatpackController extends BaseScriptComponent {
       p.so.getTransform().setLocalRotation(s.rot)
       finish()
     }
-    // Ghost + arrow hide the moment the step completes.
-    this.ghosts[stepIndex].enabled = false
+    // The arrow hides at once; the ghost fades out (update) while the part flies in.
     this.arrow.enabled = false
   }
 
@@ -716,8 +738,10 @@ export class FlatpackController extends BaseScriptComponent {
     this.clickAudio.play(1)
     this.clickCount++
     this.lastClickStep = stepIndex
+    // Subtle pop on the part that just snapped in.
+    const placed = this.parts.find((p) => p.placed && p.so.getTransform().getLocalPosition().distance(s.pos) < 0.01)
+    if (placed) this.pops.push({so: placed.so, t: 0})
     this.step = stepIndex + 1
-    print(`[FLATPACK] step ${stepIndex + 1} done (${s.type})`)
     if (this.step >= STEPS.length) this.complete()
     else this.showStep()
   }
@@ -726,7 +750,10 @@ export class FlatpackController extends BaseScriptComponent {
     const s = STEPS[this.step]
     this.counterText.text = `Step ${this.step + 1}/${STEPS.length}`
     this.instructionText.text = s.text
-    this.ghosts.forEach((g, i) => (g.enabled = i === this.step))
+    // The new ghost fades in (update); any previous one keeps fading out.
+    const g = this.ghosts[this.step]
+    g.enabled = true
+    this.ghostAlpha[this.step] = 0
     this.ghostShownAt = this.clock
     this.rebuildArrow()
   }
@@ -744,7 +771,12 @@ export class FlatpackController extends BaseScriptComponent {
     // Start just above the slot, end just above the ghost, arc up between them.
     const p0 = a.add(new vec3(0, 6, 0))
     const p2 = b.add(new vec3(0, s.type === "leg" ? LEG.h / 2 + 4 : 5, 0))
-    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, 22, 0))
+    // Arc up, and bow sideways (to the user's left) so the path still reads when the part
+    // travels toward the user (e.g. rack at the back -> a front leg corner).
+    const flat = new vec3(p2.x - p0.x, 0, p2.z - p0.z)
+    let side = flat.length > 0.01 ? new vec3(-flat.z, 0, flat.x).normalize() : new vec3(-1, 0, 0)
+    if (side.x > 0) side = side.uniformScale(-1)
+    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, 22, 0)).add(side.uniformScale(12))
     const pts: vec3[] = []
     const N = 20
     for (let i = 0; i <= N; i++) {
@@ -761,6 +793,8 @@ export class FlatpackController extends BaseScriptComponent {
     g.tube(pts, 0.35, CYAN)
     g.cone(base, end, 1.4, CYAN)
     this.arrowVisual.mesh = g.mesh()
+    this.arrowAlpha = 0
+    this.arrowMat.mainPass.baseColor = new vec4(0, 0, 0, 1)
     this.arrow.enabled = true
   }
 
@@ -779,7 +813,6 @@ export class FlatpackController extends BaseScriptComponent {
     this.hintUntil = this.clock + HINT_SECONDS
     this.errorAudio.play(1)
     this.flashPart = this.parts.find((p) => !p.placed && p.type === want) ?? null
-    print(`[FLATPACK] mistake: ${this.hintText.text}`)
   }
 
   private hideMistake(): void {
@@ -796,14 +829,12 @@ export class FlatpackController extends BaseScriptComponent {
 
   private complete(): void {
     this.endTime = this.clock
-    this.ghosts.forEach((g) => (g.enabled = false))
-    this.arrow.enabled = false
+    this.arrow.enabled = false   // ghosts fade out in update
     this.tray.enabled = false
     this.card.enabled = false
     this.hint.enabled = false
     this.completeTime.text = `Total time ${fmtTime(this.endTime - this.startTime)}`
     this.completeCard.enabled = true
-    print(`[FLATPACK] complete: ${this.completeTime.text}`)
   }
 
   // ─── Per-frame ──────────────────────────────────────────────────────────
@@ -827,15 +858,42 @@ export class FlatpackController extends BaseScriptComponent {
       }
     }
 
-    // Ghost pulse (1.2 s period) with a short fade-in when a step starts.
-    if (this.placed && this.step < STEPS.length) {
-      const fade = Math.min(1, (this.clock - this.ghostShownAt) / 0.4)
-      const wave = 0.5 + 0.5 * Math.sin((this.clock / GHOST_PERIOD) * Math.PI * 2)
-      const k = fade * (0.35 + 0.65 * wave)
-      this.ghostMat.mainPass.baseColor = new vec4(k, k, k, 1)
-      this.ghostScale = 1.0 + 0.03 * wave
-      const g = this.ghosts[this.step]
-      g.getTransform().setLocalScale(vec3.one().uniformScale(this.ghostScale))
+    // Ghosts: the current one fades in and pulses (1.2 s period); finished ones fade out.
+    const wave = 0.5 + 0.5 * Math.sin((this.clock / GHOST_PERIOD) * Math.PI * 2)
+    const cur = this.placed && this.step < STEPS.length ? this.step : -1
+    for (let i = 0; i < this.ghosts.length; i++) {
+      const g = this.ghosts[i]
+      if (!g.enabled) continue
+      const target = i === cur ? 1 : 0
+      const a = this.ghostAlpha[i] + Math.sign(target - this.ghostAlpha[i]) * dt / GHOST_FADE_S
+      this.ghostAlpha[i] = Math.min(1, Math.max(0, a))
+      if (target === 0 && this.ghostAlpha[i] <= 0) {
+        g.enabled = false
+        continue
+      }
+      const e = this.ghostAlpha[i] * this.ghostAlpha[i] * (3 - 2 * this.ghostAlpha[i])
+      const k = e * (0.35 + 0.65 * wave)
+      this.ghostMats[i].mainPass.baseColor = new vec4(k, k, k, 1)
+      if (i === cur) {
+        this.ghostScale = 1.0 + 0.03 * wave
+        g.getTransform().setLocalScale(vec3.one().uniformScale(this.ghostScale))
+      }
+    }
+
+    // Arrow fades in with each new step.
+    if (this.arrow.enabled && this.arrowAlpha < 1) {
+      this.arrowAlpha = Math.min(1, this.arrowAlpha + dt / ARROW_FADE_S)
+      const k = this.arrowAlpha * this.arrowAlpha * (3 - 2 * this.arrowAlpha)
+      this.arrowMat.mainPass.baseColor = new vec4(k, k, k, 1)
+    }
+
+    // Snap pop: a quick 7% swell and settle on the part that just clicked in.
+    for (let i = this.pops.length - 1; i >= 0; i--) {
+      const p = this.pops[i]
+      p.t = Math.min(1, p.t + dt / POP_S)
+      const s = 1 + POP_AMOUNT * Math.sin(p.t * Math.PI) * (1 - p.t * 0.5)
+      p.so.getTransform().setLocalScale(vec3.one().uniformScale(p.t >= 1 ? 1 : s))
+      if (p.t >= 1) this.pops.splice(i, 1)
     }
 
     // Mistake hint timeout + correct-part flash.
@@ -929,5 +987,29 @@ export class FlatpackController extends BaseScriptComponent {
 
   getCameraWorldPosition(): vec3 {
     return this.cam.getTransform().getWorldPosition()
+  }
+
+  /** Build position in the mat's frame (x < 0 is the user's left). */
+  getBuildInMatFrame(): vec3 {
+    return this.matRoot.getTransform().getInvertedWorldTransform()
+      .multiplyPoint(this.buildRoot.getTransform().getWorldPosition())
+  }
+
+  /**
+   * World-space bounding-box corners of the finished table (every ghost sits at a final part
+   * pose) and of every part still in the tray: what must fit in one field of view.
+   */
+  getLayoutPoints(): vec3[] {
+    const out: vec3[] = []
+    const corners = (rmv: RenderMeshVisual) => {
+      const m = rmv.getTransform().getWorldTransform()
+      const lo = rmv.mesh.aabbMin, hi = rmv.mesh.aabbMax
+      for (const x of [lo.x, hi.x]) for (const y of [lo.y, hi.y]) for (const z of [lo.z, hi.z]) {
+        out.push(m.multiplyPoint(new vec3(x, y, z)))
+      }
+    }
+    for (const g of this.ghosts) corners(g.getComponent("Component.RenderMeshVisual") as RenderMeshVisual)
+    for (const p of this.parts) if (!p.placed) p.visuals.forEach(corners)
+    return out
   }
 }
