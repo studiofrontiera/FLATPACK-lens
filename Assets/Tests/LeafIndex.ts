@@ -14,6 +14,9 @@ import {TableFullBuildScenario} from "./TableFullBuildScenario"
 import {StoolFullBuildScenario} from "./StoolFullBuildScenario"
 import {ShelfFullBuildScenario} from "./ShelfFullBuildScenario"
 import {BuildAnotherScenario} from "./BuildAnotherScenario"
+import {TapToPlaceScenario} from "./TapToPlaceScenario"
+import {WrongPartTapScenario} from "./WrongPartTapScenario"
+import {PinchHintScenario} from "./PinchHintScenario"
 
 @component
 export class LeafIndex extends BaseScriptComponent {
@@ -33,5 +36,8 @@ export class LeafIndex extends BaseScriptComponent {
     {id: "flatpack-stool-full-build", typename: StoolFullBuildScenario.getTypeName()},
     {id: "flatpack-shelf-full-build", typename: ShelfFullBuildScenario.getTypeName()},
     {id: "flatpack-build-another", typename: BuildAnotherScenario.getTypeName()},
+    {id: "flatpack-tap-to-place", typename: TapToPlaceScenario.getTypeName()},
+    {id: "flatpack-wrong-part-tap", typename: WrongPartTapScenario.getTypeName()},
+    {id: "flatpack-pinch-hint", typename: PinchHintScenario.getTypeName()},
   ]
 }

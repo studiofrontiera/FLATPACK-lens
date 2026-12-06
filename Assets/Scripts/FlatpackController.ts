@@ -59,6 +59,10 @@ const SNAP_CM = 15               // max offset from the eye->part ray to the gho
 const SNAP_DEPTH_CM = 45         // how far BEYOND the ghost (along the ray) still counts
 const GHOST_PERIOD = 1.2
 const HINT_SECONDS = 2.0
+const TAP_MOVE_CM = 6            // a release this close to where the pinch started is a tap
+const TAP_MAX_S = 0.45          // a pinch released this quickly is a tap, wherever the hand ray dragged the part
+const FLY_PART_S = 0.6           // tap / Done: the part flies along the arrow into its slot
+const HOVER_TINT = new vec3(0.14, 0.32, 0.4)  // added to the part's base colour while targeted
 const DONE_COOLDOWN_S = 0.4      // a second Done press inside this window is ignored
 const SCAN_S = 0.9
 const FLY_S = 0.65
@@ -585,6 +589,18 @@ function plate(so: SceneObject, w: number, h: number, color: vec4, radius = 1.2)
 }
 
 /** Rotation that turns an object's +Z (the readable side of text) toward dir. */
+/**
+ * Control point of the arrow-shaped flight from a to b (same frame, Y up): arcs up and bows a
+ * little to the user's left, matching the arrow drawn for the step.
+ */
+function arcControl(a: vec3, b: vec3): vec3 {
+  const flat = new vec3(b.x - a.x, 0, b.z - a.z)
+  let side = flat.length > 0.01 ? new vec3(-flat.z, 0, flat.x).normalize() : new vec3(-1, 0, 0)
+  if (side.x > 0) side = side.uniformScale(-1)
+  const lift = 2 * (14 + Math.max(0, b.y - a.y) * 0.25)   // a quadratic Bezier peaks at half the control height
+  return a.add(b).uniformScale(0.5).add(new vec3(0, lift, 0)).add(side.uniformScale(6))
+}
+
 function facing(dir: vec3): quat {
   const hl = Math.sqrt(dir.x * dir.x + dir.z * dir.z)
   const yaw = Math.atan2(dir.x, dir.z)
@@ -611,8 +627,14 @@ interface Part {
   interactable: Interactable
   collider: ColliderComponent
   manip: InteractableManipulation
+  mat: Material                // own copy: hover highlight
   placed: boolean
   held: boolean
+  down: boolean                // a pinch on this part is in progress
+  downPos: vec3                // where the part was when the pinch started (world)
+  downAt: number               // clock time the pinch started
+  hover: number                // interactors hovering the part or its tag
+  hl: number                   // highlight 0..1 (eased)
 }
 
 interface Tag {
@@ -634,6 +656,7 @@ interface Tween {
   dur: number
   delay: number
   arc: number
+  ctrl?: vec3                  // quadratic Bezier control point (same frame as fromP/toP)
   done?: () => void
 }
 
@@ -675,6 +698,9 @@ export interface FlatpackState {
   completionCardText: string   // "Table assembled · 00:42"
   totalTimeText: string        // "00:42"
   placedParts: string[]
+  pinchHintVisible: boolean    // first-time "Pinch the part" line is on screen
+  pinchHintText: string
+  hoveredParts: string[]       // parts currently highlighted by a hover
 }
 
 export interface InventoryEntry {
@@ -766,6 +792,10 @@ export class FlatpackController extends BaseScriptComponent {
   private lastClickStep = -1
   private lastDoneAt = -1e9
   private committing = false
+  private pinchHint!: SceneObject
+  private pinchHintText!: Text
+  private pinchHintAlpha = 0
+  private pinchHintDone = false   // once per session: hidden for good after the first placement
   private lastPinchAt = -1e9     // clock of the latest hand pinch-down
   private ghostScale = 1
   private completionTime = ""
@@ -923,6 +953,10 @@ export class FlatpackController extends BaseScriptComponent {
     this.arrow = obj(this.areaRoot, "FP_Arrow")
     this.arrowVisual = visual(this.arrow, new Geo().mesh(), this.arrowMat)
     this.arrow.enabled = false
+    // First-time hint, shown once per session by the part to pinch on step 1.
+    this.pinchHint = obj(this.areaRoot, "FP_PinchHint")
+    this.pinchHintText = txt(this.pinchHint, "Pinch the part", 84, 30, 3, WHITE, 600)
+    this.pinchHint.enabled = false
 
     this.clickEmitter = obj(this.buildRoot, "FP_ClickEmitter")
     this.clickAudio = this.clickEmitter.createComponent("Component.AudioComponent") as AudioComponent
@@ -1057,12 +1091,15 @@ export class FlatpackController extends BaseScriptComponent {
     p.slots.forEach((sl, i) => {
       const k = kindOf(sl.letter)
       const so = obj(this.layoutRoot, `FP_Part_${sl.name}`, sl.pos, sl.rot)
-      const vis = visual(obj(so, "Visual"), partGeo(k, true, i * 3.7 + 1).mesh(), PART_MAT)
+      const mat = PART_MAT.clone()
+      const vis = visual(obj(so, "Visual"), partGeo(k, true, i * 3.7 + 1).mesh(), mat)
+      // Generous tap targets: single parts get a wide margin; parts lying side by side (legs,
+      // panels, the shingled shelves) keep a slim one so no target covers a neighbour.
       let colSize: vec3
       if (k.pegs) {
         const n = k.pegs.layout.length
-        colSize = new vec3(n * 2 + 6, 4, k.pegs.len + 3)
-      } else colSize = k.dims.add(new vec3(1.5, 2, 1.5))
+        colSize = new vec3(n * 2 + 9, 6, k.pegs.len + 6)
+      } else colSize = k.dims.add(k.qty > 1 ? new vec3(1.5, 2, 1.5) : new vec3(5, 4, 5))
       const collider = boxCollider(so, colSize)
       const interactable = so.createComponent(Interactable.getTypeName()) as Interactable
       const manip = so.createComponent(InteractableManipulation.getTypeName()) as InteractableManipulation
@@ -1071,9 +1108,17 @@ export class FlatpackController extends BaseScriptComponent {
       manip.setCanScale(false)
       so.enabled = false   // shown when the parts fly out of the box
       const part: Part = {name: sl.name, letter: sl.letter, kind: k, so, visual: vis, slotPos: sl.pos, slotRot: sl.rot,
-        interactable, collider, manip, placed: false, held: false}
+        interactable, collider, manip, mat, placed: false, held: false, down: false, downPos: vec3.zero(), downAt: 0, hover: 0,
+        hl: 0}
+      // A pinch arrives as trigger start/end and (when it grabs) manipulation start/end; both
+      // feed one idempotent press/release so a pinch is handled exactly once.
+      interactable.onTriggerStart.add(() => this.onGrab(part))
       manip.onManipulationStart.add(() => this.onGrab(part))
+      interactable.onTriggerEnd.add(() => this.onRelease(part))
+      interactable.onTriggerCanceled.add(() => this.onRelease(part))
       manip.onManipulationEnd.add(() => this.onRelease(part))
+      interactable.onHoverEnter.add(() => part.hover++)
+      interactable.onHoverExit.add(() => (part.hover = Math.max(0, part.hover - 1)))
       this.parts.push(part)
     })
 
@@ -1085,6 +1130,20 @@ export class FlatpackController extends BaseScriptComponent {
       plate(so, 7.5, 3.8, PLATE, 1.9)
       const text = txt(obj(so, "Text", new vec3(0, 0, 0.3)), "", 96, 7, 3, WHITE, 700)
       const tag: Tag = {letter: t.letter, so, text, kind: kindOf(t.letter)}
+      // The letter tag is a tap target too: it stands for the next part with that letter.
+      boxCollider(so, new vec3(9, 5, 1.5))
+      const ti = so.createComponent(Interactable.getTypeName()) as Interactable
+      ti.onTriggerEnd.add(() => {
+        const p = this.nextPart(tag.letter)
+        if (p) this.tapPart(p)
+      })
+      ti.onHoverEnter.add(() => {
+        const p = this.nextPart(tag.letter)
+        if (p) p.hover++
+      })
+      ti.onHoverExit.add(() => {
+        for (const p of this.parts) if (p.letter === tag.letter) p.hover = Math.max(0, p.hover - 1)
+      })
       this.tags.push(tag)
       this.refreshTag(tag)
       so.enabled = false
@@ -1300,8 +1359,16 @@ export class FlatpackController extends BaseScriptComponent {
     this.commitPart(part, true)
   }
 
+  private nextPart(letter: string): Part | null {
+    return this.parts.find((p) => !p.placed && p.letter === letter) ?? null
+  }
+
   private onGrab(p: Part): void {
+    if (p.down) return
+    p.down = true
     p.held = true
+    p.downPos = p.so.getTransform().getWorldPosition()
+    p.downAt = this.clock
     if (this.phase !== "build" || p.placed) return
     const want = this.product.steps[this.step].letter
     if (p.letter !== want) {
@@ -1311,10 +1378,25 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   private onRelease(p: Part): void {
+    if (!p.down) return
+    p.down = false
     p.held = false
     if (this.wrongHeld === p) this.wrongHeld = null
     if (p.placed) return
-    if (this.phase === "build" && p.letter === this.product.steps[this.step].letter) {
+    // A quick pinch, or one that barely moved the part, is a tap: the right part flies into its slot.
+    if (this.clock - p.downAt < TAP_MAX_S || p.so.getTransform().getWorldPosition().distance(p.downPos) < TAP_MOVE_CM) {
+      // A quick pinch can still yank the part toward the hand ray: a tap always starts from the
+      // floor slot, so the part lifts off the floor rather than from wherever the ray pulled it.
+      if (p.so.getTransform().getWorldPosition().distance(p.downPos) >= TAP_MOVE_CM) {
+        this.tweens = this.tweens.filter((tw) => tw.so !== p.so)
+        p.so.setParentPreserveWorldTransform(this.layoutRoot)
+        p.so.getTransform().setLocalPosition(p.slotPos)
+        p.so.getTransform().setLocalRotation(p.slotRot)
+      }
+      this.tapPart(p, true)
+      return
+    }
+    if (this.phase === "build" && !this.committing && p.letter === this.product.steps[this.step].letter) {
       const ghostW = this.ghosts[this.step].getTransform().getWorldPosition()
       // View-aligned snap: a far-field ray (and the preview mouse) moves the part well across the
       // view but poorly in depth, so the part must line up with the ghost as seen from the eye
@@ -1331,6 +1413,46 @@ export class FlatpackController extends BaseScriptComponent {
       }
     }
     this.returnToSlot(p)
+  }
+
+  /**
+   * Tap-to-place. The right part lifts and flies along the arrow into its ghost; a wrong part
+   * hops and settles back with the hint. Shares Done's guard (one advance in flight + cooldown),
+   * so a tap and a Done press in the same moment advance once.
+   */
+  private tapPart(p: Part, hintShown = false): void {
+    if (this.phase !== "build" || p.placed || this.step >= this.product.steps.length) return
+    const want = this.product.steps[this.step].letter
+    if (p.letter !== want) {
+      // A pinch on the part already showed the hint on press; a tag tap shows it now.
+      if (hintShown && this.hint.enabled) this.hintUntil = this.clock + HINT_SECONDS
+      else this.showMistake(p.letter, want)
+      this.hopBack(p)
+      return
+    }
+    if (this.committing || this.clock - this.lastDoneAt < DONE_COOLDOWN_S) {
+      this.hopBack(p, 0)
+      return
+    }
+    this.lastDoneAt = this.clock
+    this.commitPart(p, true)
+  }
+
+  /** Lift slightly and settle back on the slot. */
+  private hopBack(p: Part, lift = 4): void {
+    p.so.setParentPreserveWorldTransform(this.layoutRoot)
+    const t = p.so.getTransform()
+    this.tweens = this.tweens.filter((tw) => tw.so !== p.so)
+    this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: p.slotPos, fromR: t.getLocalRotation(),
+      toR: p.slotRot, fromS: 1, toS: 1, t: 0, dur: 0.45, delay: 0, arc: lift})
+  }
+
+  /** Test hook: a tap (pinch without moving) on a part by name. */
+  simulateTap(name: string): boolean {
+    const p = this.parts.find((x) => x.name === name)
+    if (!p) return false
+    this.tapPart(p)
+    return true
   }
 
   /** Test/debug hook: simulate grabbing a part by name ("leg1", "shelf", ...). */
@@ -1356,6 +1478,7 @@ export class FlatpackController extends BaseScriptComponent {
     const s = this.product.steps[this.step]
     const stepIndex = this.step
     p.placed = true
+    p.hover = 0
     p.interactable.enabled = false
     p.manip.enabled = false
     // Placed parts are not interactive: drop the collider so it never blocks a grab of a part
@@ -1366,6 +1489,7 @@ export class FlatpackController extends BaseScriptComponent {
     const tag = this.tags.find((t) => t.letter === p.letter)
     if (tag) this.refreshTag(tag)
     this.hideMistake()
+    this.pinchHintDone = true
     this.committing = true
     const finish = () => {
       this.committing = false
@@ -1380,8 +1504,11 @@ export class FlatpackController extends BaseScriptComponent {
     const t = p.so.getTransform()
     t.setLocalScale(vec3.one())
     if (animate) {
-      this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: s.pos, fromR: t.getLocalRotation(), toR: s.rot,
-        fromS: 1, toS: 1, t: 0, dur: 0.5, delay: 0, arc: 12, done: finish})
+      // Fly along the same curve the arrow draws: up, over (bowing to the user's left), down.
+      this.tweens = this.tweens.filter((tw) => tw.so !== p.so)
+      const from = t.getLocalPosition()
+      this.tweens.push({so: p.so, fromP: from, toP: s.pos, fromR: t.getLocalRotation(), toR: s.rot,
+        fromS: 1, toS: 1, t: 0, dur: FLY_PART_S, delay: 0, arc: 0, ctrl: arcControl(from, s.pos), done: finish})
     } else {
       t.setLocalPosition(s.pos)
       t.setLocalRotation(s.rot)
@@ -1409,6 +1536,22 @@ export class FlatpackController extends BaseScriptComponent {
     g.enabled = true
     this.ghostAlpha[this.step] = 0
     this.rebuildArrow()
+    if (!this.pinchHintDone && this.step === 0) this.placePinchHint(s.letter)
+  }
+
+  /** "Pinch the part" just above the letter tag of the part to pinch, turned to the eye. */
+  private placePinchHint(letter: string): void {
+    const tag = this.product.tags.find((t) => t.letter === letter)
+    if (!tag) return
+    const pos = tag.pos.add(new vec3(0, 6, 0))
+    const eye = this.areaRoot.getTransform().getInvertedWorldTransform()
+      .multiplyPoint(this.cam.getTransform().getWorldPosition())
+    const t = this.pinchHint.getTransform()
+    t.setLocalPosition(pos)
+    t.setLocalRotation(facing(eye.sub(pos)))
+    this.pinchHintAlpha = 0
+    this.pinchHintText.textFill.color = new vec4(0, 0, 0, 0)
+    this.pinchHint.enabled = true
   }
 
   private rebuildArrow(): void {
@@ -1478,7 +1621,7 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   private setFlash(on: boolean): void {
-    if (this.flashPart) this.flashPart.visual.mainMaterial = on ? this.flashMat : PART_MAT
+    if (this.flashPart) this.flashPart.visual.mainMaterial = on ? this.flashMat : this.flashPart.mat
     if (this.flashTag) this.flashTag.text.textFill.color = on ? AMBER : WHITE
   }
 
@@ -1539,7 +1682,12 @@ export class FlatpackController extends BaseScriptComponent {
       tw.t = Math.min(1, tw.t + dt / tw.dur)
       const e = tw.t < 0.5 ? 4 * tw.t * tw.t * tw.t : 1 - Math.pow(-2 * tw.t + 2, 3) / 2
       const tr = tw.so.getTransform()
-      tr.setLocalPosition(vec3.lerp(tw.fromP, tw.toP, e).add(new vec3(0, tw.arc * Math.sin(Math.PI * e), 0)))
+      if (tw.ctrl) {
+        const u = 1 - e
+        tr.setLocalPosition(tw.fromP.uniformScale(u * u).add(tw.ctrl.uniformScale(2 * u * e)).add(tw.toP.uniformScale(e * e)))
+      } else {
+        tr.setLocalPosition(vec3.lerp(tw.fromP, tw.toP, e).add(new vec3(0, tw.arc * Math.sin(Math.PI * e), 0)))
+      }
       tr.setLocalRotation(quat.slerp(tw.fromR, tw.toR, e))
       if (tw.fromS !== 1 || tw.toS !== 1) tr.setLocalScale(vec3.one().uniformScale(tw.fromS + (tw.toS - tw.fromS) * e))
       if (tw.t >= 1) {
@@ -1590,6 +1738,23 @@ export class FlatpackController extends BaseScriptComponent {
       this.arrowAlpha = Math.min(1, this.arrowAlpha + dt / ARROW_FADE_S)
       const k = this.arrowAlpha * this.arrowAlpha * (3 - 2 * this.arrowAlpha)
       this.arrowMat.mainPass.baseColor = new vec4(k, k, k, 1)
+    }
+
+    // Hover highlight: the targeted part brightens toward cyan.
+    for (const p of this.parts) {
+      const target = p.hover > 0 && this.phase === "build" && !p.placed ? 1 : 0
+      if (p.hl === target) continue
+      p.hl = target > p.hl ? Math.min(1, p.hl + dt * 8) : Math.max(0, p.hl - dt * 5)
+      p.mat.mainPass.baseColor = new vec4(1 + HOVER_TINT.x * p.hl, 1 + HOVER_TINT.y * p.hl, 1 + HOVER_TINT.z * p.hl, 1)
+    }
+
+    // First-time hint fades in on step 1 and out after the first placement.
+    if (this.pinchHint.enabled) {
+      const show = this.phase === "build" && !this.pinchHintDone ? 1 : 0
+      this.pinchHintAlpha = Math.min(1, Math.max(0, this.pinchHintAlpha + Math.sign(show - this.pinchHintAlpha) * dt / 0.5))
+      const k = this.pinchHintAlpha * 0.9
+      this.pinchHintText.textFill.color = new vec4(k, k, k, this.pinchHintAlpha)
+      if (show === 0 && this.pinchHintAlpha <= 0) this.pinchHint.enabled = false
     }
 
     for (let i = this.pops.length - 1; i >= 0; i--) {
@@ -1687,6 +1852,9 @@ export class FlatpackController extends BaseScriptComponent {
       completionCardText: this.completeText.text,
       totalTimeText: this.completionTime,
       placedParts: this.parts.filter((p) => p.placed).map((p) => p.name),
+      pinchHintVisible: this.pinchHint.isEnabledInHierarchy && this.pinchHintAlpha > 0.05,
+      pinchHintText: this.pinchHintText.text,
+      hoveredParts: this.parts.filter((p) => p.hover > 0 && !p.placed).map((p) => p.name),
     }
   }
 
@@ -1716,6 +1884,15 @@ export class FlatpackController extends BaseScriptComponent {
 
   getTargetWorldPosition(stepIndex: number): vec3 {
     return this.buildRoot.getTransform().getWorldTransform().multiplyPoint(this.product.steps[stepIndex].pos)
+  }
+
+  getTargetWorldRotation(stepIndex: number): quat {
+    return this.buildRoot.getTransform().getWorldRotation().multiply(this.product.steps[stepIndex].rot)
+  }
+
+  getPartWorldRotation(name: string): quat {
+    const p = this.parts.find((x) => x.name === name)
+    return p ? p.so.getTransform().getWorldRotation() : quat.quatIdentity()
   }
 
   getPartWorldPosition(name: string): vec3 {

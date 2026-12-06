@@ -85,6 +85,17 @@ export class FlatpackLeafInteractor extends DefaultLeafInteractor {
     return slot.name
   }
 
+  /** Tap a layout part: one real pinch (press + release, no drag) on FP_Part_<name>. */
+  async tapPart(partName: string, waitMs = 1200): Promise<void> {
+    await this.trigger(this.part(partName))
+    await sleep(waitMs)
+  }
+
+  /** Tap a letter tag on the floor (FP_Tag_<letter>). */
+  async tapTag(letter: string, waitMs = 1200): Promise<void> {
+    await this.press(`FP_Tag_${letter}`, waitMs)
+  }
+
   /** Pinch the UIKit Done button on the instruction card. */
   async pressDone(): Promise<void> {
     const btn = findInteractablesByName("FP_DoneButton", undefined, true)[0]
