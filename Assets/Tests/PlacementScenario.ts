@@ -1,5 +1,6 @@
 // Done criterion 1: the flat-pack box sits on the floor in front of me; scanning it lays the work
-// area out ahead with the parts on the floor at its left, all inside one field of view.
+// area out ahead: the build spot centred and nearest me, the parts in groups on its left and right,
+// all inside one field of view.
 import {Scenario} from "Leaf.lspkg/Scenarios/scenario/Scenario"
 import {expect} from "Leaf.lspkg/Utils/common/Expect"
 import {findSceneObjectByName, sleep} from "Leaf.lspkg/Utils/common/Utils"
@@ -40,21 +41,35 @@ export class PlacementScenario extends Scenario {
     expect(findSceneObjectByName("FP_WorkArea").enabled).toBe(true)
     expect(s.trayVisible).toBe(true)
 
-    // Work area in front of the user, within reach, on the floor below eye level.
+    // Work zone on the floor straight ahead (centred on the gaze direction), at least 90 cm out
+    // and as near as the display allows (flatpack-step-fov checks every step fits the view).
     const mat = c.getMatWorldPosition()
     const horiz = new vec3(mat.x - cam.x, 0, mat.z - cam.z).length
-    expect(horiz).toBeGreaterThan(60)
-    expect(140).toBeGreaterThan(horiz)
+    expect(horiz).toBeGreaterThan(89)
+    expect(421).toBeGreaterThan(horiz)
+    const rel = mat.sub(cam)
+    expect(3).toBeGreaterThan(Math.abs(rel.x * fwd.z - rel.z * fwd.x))
     expect(cam.y - mat.y).toBeGreaterThan(30)
     // The area is in front of the user (along the eye's horizontal look direction).
     expect(mat.sub(cam).dot(fwd)).toBeGreaterThan(30)
 
-    // Parts lie on the floor at the left of the build (area frame: -X = user's left).
+    // Parts lie on the floor in groups LEFT and RIGHT of the build spot (area frame: +X right,
+    // +Z toward the user), spread symmetrically about it; none in the lane in front of or behind it.
     const tray = c.getTrayInMatFrame()
     const build = c.getBuildInMatFrame()
-    expect(0).toBeGreaterThan(tray.x)
-    expect(build.x - 20).toBeGreaterThan(tray.x)
     expect(8).toBeGreaterThan(Math.abs(tray.y))
+    const inv = findSceneObjectByName("FP_WorkArea").getTransform().getInvertedWorldTransform()
+    let minX = 1e9, maxX = -1e9
+    for (const n of c.getPartNames()) {
+      const q = inv.multiplyPoint(findSceneObjectByName(`FP_Part_${n}`).getTransform().getWorldPosition())
+      minX = Math.min(minX, q.x)
+      maxX = Math.max(maxX, q.x)
+      // Every part lies in a side group: nothing in the lane in front of or behind the build spot.
+      expect(Math.abs(q.x - build.x)).toBeGreaterThan(20)
+    }
+    expect(build.x - 25).toBeGreaterThan(minX)
+    expect(maxX).toBeGreaterThan(build.x + 25)
+    expect(15).toBeGreaterThan(Math.abs((minX + maxX) / 2 - build.x))
 
     // Build (finished-piece extent) + every layout part fit one Specs field of view (~32 x 37 deg)
     // from the user's eye.

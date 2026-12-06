@@ -20,6 +20,7 @@ import {PinchHintScenario} from "./PinchHintScenario"
 import {ProductCardScenario} from "./ProductCardScenario"
 import {StepToolsScenario} from "./StepToolsScenario"
 import {HolesLineUpScenario} from "./HolesLineUpScenario"
+import {StepFovScenario} from "./StepFovScenario"
 
 @component
 export class LeafIndex extends BaseScriptComponent {
@@ -45,5 +46,6 @@ export class LeafIndex extends BaseScriptComponent {
     {id: "flatpack-product-card", typename: ProductCardScenario.getTypeName()},
     {id: "flatpack-step-tools", typename: StepToolsScenario.getTypeName()},
     {id: "flatpack-holes-line-up", typename: HolesLineUpScenario.getTypeName()},
+    {id: "flatpack-step-fov", typename: StepFovScenario.getTypeName()},
   ]
 }
