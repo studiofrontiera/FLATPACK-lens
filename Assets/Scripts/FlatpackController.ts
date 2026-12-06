@@ -701,6 +701,7 @@ export interface FlatpackState {
   pinchHintVisible: boolean    // first-time "Pinch the part" line is on screen
   pinchHintText: string
   hoveredParts: string[]       // parts currently highlighted by a hover
+  hoverHighlight: number       // strongest hover highlight on a layout part (0..1)
 }
 
 export interface InventoryEntry {
@@ -1855,6 +1856,7 @@ export class FlatpackController extends BaseScriptComponent {
       pinchHintVisible: this.pinchHint.isEnabledInHierarchy && this.pinchHintAlpha > 0.05,
       pinchHintText: this.pinchHintText.text,
       hoveredParts: this.parts.filter((p) => p.hover > 0 && !p.placed).map((p) => p.name),
+      hoverHighlight: this.parts.reduce((m, p) => Math.max(m, p.placed ? 0 : p.hl), 0),
     }
   }
 

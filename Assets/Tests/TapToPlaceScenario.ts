@@ -18,6 +18,24 @@ export class TapToPlaceScenario extends Scenario {
     const it = new FlatpackLeafInteractor()
     await it.placeSurface()
 
+    // Hover highlight: aiming at the part lights it up; aiming at its letter tag lights the part too.
+    await it.hoverDuring("FP_Part_top", 1000, () => {
+      const h = c.getState()
+      print(`[FLATPACK-LEAF] hover part: hovered=${h.hoveredParts.join(",")} highlight=${h.hoverHighlight.toFixed(2)}`)
+      expect(h.hoveredParts.includes("top")).toBe(true)
+      expect(h.hoverHighlight).toBeGreaterThan(0.9)
+    })
+    await sleep(500)
+    expect(0.05).toBeGreaterThan(c.getState().hoverHighlight)
+    await it.hoverDuring("FP_Tag_B", 1000, () => {
+      const h = c.getState()
+      print(`[FLATPACK-LEAF] hover tag B: hovered=${h.hoveredParts.join(",")}`)
+      expect(h.hoveredParts.includes("leg1")).toBe(true)
+      expect(h.hoverHighlight).toBeGreaterThan(0.9)
+    })
+    await sleep(500)
+    expect(c.getState().hoveredParts.length).toBe(0)
+
     // Step 1 (A, tabletop): a single real pinch on the part.
     const s0 = c.getState()
     expect(s0.step).toBe(0)

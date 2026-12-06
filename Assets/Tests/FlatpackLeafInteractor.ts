@@ -91,6 +91,16 @@ export class FlatpackLeafInteractor extends DefaultLeafInteractor {
     await sleep(waitMs)
   }
 
+  /** Hover a part (or tag) for ms, running check() halfway through while the hover is held. */
+  async hoverDuring(objName: string, ms: number, check: () => void): Promise<void> {
+    const i = findInteractablesByName(objName, undefined, true)[0]
+    if (!i) throw new Error(`${objName} interactable not found or not enabled`)
+    const h = this.hover(i, ms)
+    await sleep(ms / 2)
+    check()
+    await h
+  }
+
   /** Tap a letter tag on the floor (FP_Tag_<letter>). */
   async tapTag(letter: string, waitMs = 1200): Promise<void> {
     await this.press(`FP_Tag_${letter}`, waitMs)
