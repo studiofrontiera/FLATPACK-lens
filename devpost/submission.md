@@ -1,6 +1,6 @@
 # Devpost submission draft: FLATPACK
 
-> Draft. Not submitted. Review and edit before pasting into Devpost.
+> Final text for the Devpost form.
 
 ## Title
 FLATPACK
@@ -54,5 +54,5 @@ Lens Studio 5.25, SPECS, Spectacles Interaction Kit, UI Kit, LEAF, CLAD (ls-clad
 Planned with the Devpost Learn skill pack and built by an AI coding agent (Claude Code + CLAD). The author directed the concept and decisions and reviewed every pass. Uses Snap's templates and packages; original code is MIT-licensed.
 
 ## Links (to fill in)
-- Video (YouTube, public): TODO
+- Video (YouTube, public): https://youtu.be/2CtUqWpEa3Y
 - Repo (GitHub): https://github.com/studiofrontiera/FLATPACK-lens

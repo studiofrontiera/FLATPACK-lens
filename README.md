@@ -3,6 +3,8 @@
 Scan the box. Build it right, hands-free. A flat-pack furniture assembly guide for SPECS, Snap’s AR glasses. Entry for Devpost “Learn AR with SPECS”, Round 2.
 
 > Status: working in Lens Studio 5.25.1 Interactive Preview. All 21 LEAF scenarios pass.
+>
+> Demo video: https://youtu.be/2CtUqWpEa3Y
 
 ![FLATPACK](media/devpost-cover-1500x1000.png)
 
