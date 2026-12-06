@@ -38,3 +38,4 @@ leaf_plugin_settings.json
 build-logs/
 .clad/
 media/_work/
+media/*.mp4
