@@ -55,4 +55,4 @@ Planned with the Devpost Learn skill pack and built by an AI coding agent (Claud
 
 ## Links (to fill in)
 - Video (YouTube, public): TODO
-- Repo (GitHub): TODO
+- Repo (GitHub): https://github.com/studiofrontiera/FLATPACK-lens
