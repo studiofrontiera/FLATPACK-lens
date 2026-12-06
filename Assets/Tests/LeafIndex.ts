@@ -17,6 +17,9 @@ import {BuildAnotherScenario} from "./BuildAnotherScenario"
 import {TapToPlaceScenario} from "./TapToPlaceScenario"
 import {WrongPartTapScenario} from "./WrongPartTapScenario"
 import {PinchHintScenario} from "./PinchHintScenario"
+import {ProductCardScenario} from "./ProductCardScenario"
+import {StepToolsScenario} from "./StepToolsScenario"
+import {HolesLineUpScenario} from "./HolesLineUpScenario"
 
 @component
 export class LeafIndex extends BaseScriptComponent {
@@ -39,5 +42,8 @@ export class LeafIndex extends BaseScriptComponent {
     {id: "flatpack-tap-to-place", typename: TapToPlaceScenario.getTypeName()},
     {id: "flatpack-wrong-part-tap", typename: WrongPartTapScenario.getTypeName()},
     {id: "flatpack-pinch-hint", typename: PinchHintScenario.getTypeName()},
+    {id: "flatpack-product-card", typename: ProductCardScenario.getTypeName()},
+    {id: "flatpack-step-tools", typename: StepToolsScenario.getTypeName()},
+    {id: "flatpack-holes-line-up", typename: HolesLineUpScenario.getTypeName()},
   ]
 }

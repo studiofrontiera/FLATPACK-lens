@@ -31,10 +31,18 @@ export class ScanStandInScenario extends Scenario {
     expect(findSceneObjectByName("FP_ScanSweep").isEnabledInHierarchy).toBe(true)
     expect(s1.splashVisible).toBe(false)
 
-    // ...then the inventory: parts laid out, every tag shown, the "Check your parts" card.
-    await it.waitPhase("inventory")
-    await sleep(2200)
+    // ...then the product card (the whole product at a glance), not yet the parts...
+    await it.waitPhase("product")
+    const sp = c.getState()
+    expect(sp.productCardVisible).toBe(true)
+    expect(sp.productCardTitle).toBe(def.title)
+    expect(sp.inventoryCardVisible).toBe(false)
+    expect(sp.trayVisible).toBe(false)
+
+    // ...then "What's in the box": parts laid out, every tag shown, the inventory card.
+    await it.openBox()
     const s2 = c.getState()
+    expect(s2.productCardVisible).toBe(false)
     print(`[FLATPACK-LEAF] scan: label "${s0.boxLabelText}" -> ${s2.product}, scans ${s2.scanCount}`)
     expect(s2.scanCount).toBe(1)
     expect(s2.product).toBe(def.id)

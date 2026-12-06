@@ -28,7 +28,8 @@ export class PlacementScenario extends Scenario {
     const boxHoriz = new vec3(box.x - cam.x, 0, box.z - cam.z).length
     expect(boxHoriz).toBeGreaterThan(60)
     expect(140).toBeGreaterThan(boxHoriz)
-    expect(cam.z - box.z).toBeGreaterThan(30)
+    const fwd = c.getCameraForward()
+    expect(box.sub(cam).dot(fwd)).toBeGreaterThan(30)
     expect(2).toBeGreaterThan(Math.abs(box.y - c.getFloorY()))
 
     await new FlatpackLeafInteractor().begin("table")
@@ -45,8 +46,8 @@ export class PlacementScenario extends Scenario {
     expect(horiz).toBeGreaterThan(60)
     expect(140).toBeGreaterThan(horiz)
     expect(cam.y - mat.y).toBeGreaterThan(30)
-    // Camera starts looking down -Z: the area is in front (negative z).
-    expect(cam.z - mat.z).toBeGreaterThan(30)
+    // The area is in front of the user (along the eye's horizontal look direction).
+    expect(mat.sub(cam).dot(fwd)).toBeGreaterThan(30)
 
     // Parts lie on the floor at the left of the build (area frame: -X = user's left).
     const tray = c.getTrayInMatFrame()
@@ -57,7 +58,7 @@ export class PlacementScenario extends Scenario {
 
     // Build (finished-piece extent) + every layout part fit one Specs field of view (~32 x 37 deg)
     // from the user's eye.
-    const fov = angularExtent(c.getLayoutPoints(), cam)
+    const fov = angularExtent(c.getLayoutPoints(), cam, fwd)
     print(`[FLATPACK-LEAF] placement ok: box=${boxHoriz.toFixed(1)} horiz=${horiz.toFixed(1)} drop=${(cam.y - mat.y).toFixed(1)} trayX=${tray.x.toFixed(1)} buildX=${build.x.toFixed(1)} fov=${fov.w.toFixed(1)}x${fov.h.toFixed(1)}deg`)
     expect(32).toBeGreaterThan(fov.w)
     expect(37).toBeGreaterThan(fov.h)
@@ -65,8 +66,10 @@ export class PlacementScenario extends Scenario {
 }
 
 /** Smallest yaw/pitch-aligned angular box (degrees) containing all points, seen from eye. */
-function angularExtent(points: vec3[], eye: vec3): {w: number, h: number} {
-  const dirs = points.map((p) => p.sub(eye))
+function angularExtent(points: vec3[], eye: vec3, fwd: vec3): {w: number, h: number} {
+  // Express each direction in the eye's horizontal frame (x right, y up, looking down -z).
+  const right = fwd.cross(vec3.up())
+  const dirs = points.map((p) => { const d = p.sub(eye); return new vec3(d.dot(right), d.y, -d.dot(fwd)) })
   let yaw = 0, pitch = 0, w = 0, h = 0
   for (let it = 0; it < 25; it++) {
     let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9

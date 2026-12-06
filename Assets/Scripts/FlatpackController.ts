@@ -30,6 +30,7 @@ const ERROR_SFX = requireAsset("../Audio/error.wav") as AudioTrackAsset
 const CHIME_SFX = requireAsset("../Audio/chime.wav") as AudioTrackAsset
 // Unlit + base texture (the FRONTIERA logo), alpha blended.
 const LOGO_MAT = requireAsset("../Materials/LogoMat.mat") as Material
+const LOGO_TEX = requireAsset("../Brand/frontiera-logo-glow.png") as Texture
 const LOGO_ASPECT = 1380 / 345
 
 // ─── Floor + work area ──────────────────────────────────────────────────────
@@ -52,8 +53,17 @@ const HUD_PITCH_DEG = 15.5
 const HUD_DEADZONE_DEG = 4
 const HUD_RATE = 4
 const CARD_W = 28
-const CARD_H = 9
+const CARD_H = 11
 const BTN_D = 7
+const FOOTER_W = CARD_W - 7      // step card footer text (left-aligned, after the tool icon)
+const PC_W = 42                  // product card
+const PC_H = 19
+const PC_LIFT = -22              // the step HUD rides ~15° above gaze; the product card sits near the view centre
+const PC_TEXT_X = 5.5
+const PC_TEXT_W = 26
+const PC_MODEL_CM = 13           // the finished piece fits this size on the card
+const PC_MODEL_H_CM = 9.5        // ...and never taller than this, so tall pieces stay on the card
+const PC_SPIN_DEG_S = 28
 
 const SNAP_CM = 15               // max offset from the eye->part ray to the ghost to snap in
 const SNAP_DEPTH_CM = 45         // how far BEYOND the ghost (along the ray) still counts
@@ -98,6 +108,8 @@ const RY = (d: number) => quat.angleAxis(deg(d), new vec3(0, 1, 0))
 const RZ = (d: number) => quat.angleAxis(deg(d), new vec3(0, 0, 1))
 
 // ─── Product data ───────────────────────────────────────────────────────────
+// All sizes are real centimetres (world units). The product card's W × D × H is measured from the
+// assembled geometry, so it always matches what the user builds.
 
 type Shape = "box" | "cyl" | "frame" | "pegs"
 
@@ -111,6 +123,13 @@ interface Pegs {
   layoutRot: quat
 }
 
+/** A round detail on a part's surface (part-local): a pre-drilled hole or a cam-lock disc. */
+interface Dot {
+  pos: vec3              // on the surface
+  n: vec3                // surface normal
+  r: number
+}
+
 interface KindDef {
   letter: string
   qty: number            // items behind the tag ("B ×4"); a hardware pack counts its pieces
@@ -118,6 +137,9 @@ interface KindDef {
   dims: vec3             // box: size; cyl: (2r, h, 2r); frame: (outer, bar, outer)
   color: vec4
   pegs?: Pegs
+  holes?: Dot[]          // pre-drilled holes, placed where the next part goes
+  cams?: Dot[]           // cam-lock discs (steel, with a slot)
+  stud?: number          // threaded steel stud out of the part's -Y end (leg screws), length cm
 }
 
 interface SlotDef {
@@ -127,11 +149,21 @@ interface SlotDef {
   rot: quat
 }
 
+export type ToolId = "allen" | "screwdriver"
+export const TOOL_NAMES: {[k in ToolId]: string} = {allen: "Allen key", screwdriver: "Screwdriver"}
+
 interface StepDef {
   letter: string
   text: string           // <= 8 words
   pos: vec3              // build-local target
   rot: quat
+  tool?: ToolId          // tool shown on the step card ("Allen key")
+  tip?: string           // one short tip
+}
+
+export interface ToolDef {
+  label: string          // "Allen key 4 mm"
+  included: boolean
 }
 
 export interface ProductDef {
@@ -139,6 +171,10 @@ export interface ProductDef {
   title: string          // "Side table"
   short: string          // "Table" (completion: "Table assembled")
   boxName: string        // printed on the box label
+  material: string       // "Oak veneer"
+  weightKg: number
+  minutes: number        // assembly time, 1 person
+  tools: ToolDef[]
   kinds: KindDef[]
   slots: SlotDef[]
   tags: {letter: string, pos: vec3}[]
@@ -148,137 +184,168 @@ export interface ProductDef {
   flipHeight: number     // > 0: built upside down, flipped upright when complete
 }
 
-// Side table: 40 x 40 top, four 45 cm legs, a shelf, four bolts. Built upside down.
-const T_TOP = new vec3(40, 2, 40)
-const T_LEG = new vec3(4, 45, 4)
-const T_SHELF = new vec3(34, 1.5, 34)
-const T_INSET = 18
-const T_SHELF_Y = 2 + 30
+const UP = new vec3(0, 1, 0)
+const HOLE_R = 0.55
+const quad4 = (x: number, z: number) => [new vec3(-x, 0, -z), new vec3(x, 0, -z), new vec3(-x, 0, z), new vec3(x, 0, z)]
+
+// Side table: 45 × 45 × 50 cm. 45 cm top (2.5 thick), four 4 × 4 × 47.5 legs, a shelf, four bolts.
+// Built upside down on its top, then turned over.
+const T_TOP = new vec3(45, 2.5, 45)
+const T_LEG = new vec3(4, 47.5, 4)
+const T_SHELF = new vec3(35, 1.5, 35)
+const T_INSET = 18.5                     // leg centre 4 cm in from each edge
+const T_SHELF_Y = T_TOP.y + 30
+const T_BOLT = 16.5
 const TABLE: ProductDef = {
   id: "table", title: "Side table", short: "Table", boxName: "SIDE TABLE",
+  material: "Oak veneer", weightKg: 6.5, minutes: 15,
+  tools: [{label: "Allen key 4 mm", included: true}],
   kinds: [
-    {letter: "A", qty: 1, shape: "box", dims: T_TOP, color: OAK},
-    {letter: "B", qty: 4, shape: "box", dims: T_LEG, color: OAK},
-    {letter: "C", qty: 1, shape: "box", dims: T_SHELF, color: OAK},
+    {letter: "A", qty: 1, shape: "box", dims: T_TOP, color: OAK,
+      holes: quad4(T_INSET, T_INSET).map((p) => ({pos: p.add(new vec3(0, T_TOP.y / 2, 0)), n: UP, r: HOLE_R}))},
+    {letter: "B", qty: 4, shape: "box", dims: T_LEG, color: OAK, stud: 1.6},
+    {letter: "C", qty: 1, shape: "box", dims: T_SHELF, color: OAK,
+      holes: quad4(T_BOLT, T_BOLT).map((p) => ({pos: p.add(new vec3(0, T_SHELF.y / 2, 0)), n: UP, r: 0.45}))},
     {letter: "D", qty: 4, shape: "pegs", dims: new vec3(34, 7, 34), color: STEEL, pegs: {
       r: 0.5, len: 6, head: true,
-      build: [new vec3(-16.5, 0, -16.5), new vec3(16.5, 0, -16.5), new vec3(-16.5, 0, 16.5), new vec3(16.5, 0, 16.5)],
+      build: quad4(T_BOLT, T_BOLT),
       buildRot: Q0,
       layout: [new vec3(-4.5, 0, 0), new vec3(-1.5, 0, 0), new vec3(1.5, 0, 0), new vec3(4.5, 0, 0)],
       layoutRot: RX(90)}},
   ],
   slots: [
-    {name: "top", letter: "A", pos: new vec3(-20, 1, -20), rot: Q0},
-    {name: "leg1", letter: "B", pos: new vec3(-19.5, 2, 8), rot: RZ(90)},
-    {name: "leg2", letter: "B", pos: new vec3(-19.5, 2, 15), rot: RZ(90)},
-    {name: "leg3", letter: "B", pos: new vec3(-19.5, 2, 22), rot: RZ(90)},
-    {name: "leg4", letter: "B", pos: new vec3(-19.5, 2, 29), rot: RZ(90)},
-    {name: "shelf", letter: "C", pos: new vec3(25, 0.75, 25), rot: Q0},
+    {name: "top", letter: "A", pos: new vec3(-22, T_TOP.y / 2, -22), rot: Q0},
+    {name: "leg1", letter: "B", pos: new vec3(-20.5, 2, 8), rot: RZ(90)},
+    {name: "leg2", letter: "B", pos: new vec3(-20.5, 2, 15), rot: RZ(90)},
+    {name: "leg3", letter: "B", pos: new vec3(-20.5, 2, 22), rot: RZ(90)},
+    {name: "leg4", letter: "B", pos: new vec3(-20.5, 2, 29), rot: RZ(90)},
+    {name: "shelf", letter: "C", pos: new vec3(27, 0.75, 27), rot: Q0},
     {name: "bolts", letter: "D", pos: new vec3(-22, 0.9, 38), rot: Q0},
   ],
   tags: [
-    {letter: "A", pos: new vec3(-35, 3, -5)},
-    {letter: "B", pos: new vec3(-36, 6, 18.5)},
-    {letter: "C", pos: new vec3(12, 3, 38)},
+    {letter: "A", pos: new vec3(-38, 4, -6)},
+    {letter: "B", pos: new vec3(-38, 6, 18.5)},
+    {letter: "C", pos: new vec3(13, 3, 40)},
     {letter: "D", pos: new vec3(-34, 2, 38)},
   ],
   steps: [
-    {letter: "A", text: "Lay tabletop A face down", pos: new vec3(0, 1, 0), rot: Q0},
-    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-T_INSET, 2 + 22.5, -T_INSET), rot: Q0},
-    {letter: "B", text: "Add second leg B", pos: new vec3(T_INSET, 2 + 22.5, -T_INSET), rot: Q0},
-    {letter: "B", text: "Add third leg B", pos: new vec3(-T_INSET, 2 + 22.5, T_INSET), rot: Q0},
-    {letter: "B", text: "Add last leg B", pos: new vec3(T_INSET, 2 + 22.5, T_INSET), rot: Q0},
+    {letter: "A", text: "Lay tabletop A face down", pos: new vec3(0, T_TOP.y / 2, 0), rot: Q0,
+      tip: "Holes face up"},
+    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-T_INSET, T_TOP.y + T_LEG.y / 2, -T_INSET), rot: Q0,
+      tip: "By hand. Don't fully tighten yet"},
+    {letter: "B", text: "Add second leg B", pos: new vec3(T_INSET, T_TOP.y + T_LEG.y / 2, -T_INSET), rot: Q0},
+    {letter: "B", text: "Add third leg B", pos: new vec3(-T_INSET, T_TOP.y + T_LEG.y / 2, T_INSET), rot: Q0},
+    {letter: "B", text: "Add last leg B", pos: new vec3(T_INSET, T_TOP.y + T_LEG.y / 2, T_INSET), rot: Q0},
     {letter: "C", text: "Slide shelf C onto the legs", pos: new vec3(0, T_SHELF_Y, 0), rot: Q0},
-    {letter: "D", text: "Fix shelf C with bolts D", pos: new vec3(0, T_SHELF_Y + 1, 0), rot: Q0},
+    {letter: "D", text: "Fix shelf C with bolts D", pos: new vec3(0, T_SHELF_Y + 1, 0), rot: Q0,
+      tool: "allen", tip: "Then tighten all legs"},
   ],
-  buildPos: new vec3(28, 0, -20),
-  footprint: new vec2(40, 40),
-  flipHeight: 47,
+  buildPos: new vec3(30, 0, -21),
+  footprint: new vec2(T_TOP.x, T_TOP.z),
+  flipHeight: T_TOP.y + T_LEG.y,
 }
 
-// Stool: round seat (32 cm), four 42 cm legs, a square footrest. Built upside down.
-const S_SEAT_R = 16
+// Stool: seat Ø 34 cm (3 thick), four 4 × 4 × 42 legs (45 cm high), a square footrest.
+const S_SEAT_R = 17
 const S_SEAT_T = 3
-const S_LEG = new vec3(3.5, 42, 3.5)
-const S_INSET = 10
+const S_LEG = new vec3(4, 42, 4)
+const S_INSET = 9.5
 const STOOL: ProductDef = {
   id: "stool", title: "Stool", short: "Stool", boxName: "STOOL",
+  material: "Solid birch", weightKg: 3.2, minutes: 10,
+  tools: [{label: "Allen key 4 mm", included: true}],
   kinds: [
-    {letter: "A", qty: 1, shape: "cyl", dims: new vec3(S_SEAT_R * 2, S_SEAT_T, S_SEAT_R * 2), color: BIRCH},
-    {letter: "B", qty: 4, shape: "box", dims: S_LEG, color: BIRCH},
-    {letter: "C", qty: 1, shape: "frame", dims: new vec3(22, 2, 22), color: MATTE_WHITE},
+    {letter: "A", qty: 1, shape: "cyl", dims: new vec3(S_SEAT_R * 2, S_SEAT_T, S_SEAT_R * 2), color: BIRCH,
+      holes: quad4(S_INSET, S_INSET).map((p) => ({pos: p.add(new vec3(0, S_SEAT_T / 2, 0)), n: UP, r: HOLE_R}))},
+    {letter: "B", qty: 4, shape: "box", dims: S_LEG, color: BIRCH, stud: 1.6},
+    {letter: "C", qty: 1, shape: "frame", dims: new vec3(S_INSET * 2 + 2, 2, S_INSET * 2 + 2), color: MATTE_WHITE},
   ],
   slots: [
-    {name: "seat", letter: "A", pos: new vec3(-20, 1.5, -20), rot: Q0},
-    {name: "leg1", letter: "B", pos: new vec3(-19, 1.75, 8), rot: RZ(90)},
-    {name: "leg2", letter: "B", pos: new vec3(-19, 1.75, 14.5), rot: RZ(90)},
-    {name: "leg3", letter: "B", pos: new vec3(-19, 1.75, 21), rot: RZ(90)},
-    {name: "leg4", letter: "B", pos: new vec3(-19, 1.75, 27.5), rot: RZ(90)},
+    {name: "seat", letter: "A", pos: new vec3(-20, 1.5, -21), rot: Q0},
+    {name: "leg1", letter: "B", pos: new vec3(-19, 2, 8), rot: RZ(90)},
+    {name: "leg2", letter: "B", pos: new vec3(-19, 2, 14.5), rot: RZ(90)},
+    {name: "leg3", letter: "B", pos: new vec3(-19, 2, 21), rot: RZ(90)},
+    {name: "leg4", letter: "B", pos: new vec3(-19, 2, 27.5), rot: RZ(90)},
     {name: "footrest", letter: "C", pos: new vec3(23, 1, 21), rot: Q0},
   ],
   tags: [
-    {letter: "A", pos: new vec3(-33, 4, -7)},
+    {letter: "A", pos: new vec3(-34, 4, -7)},
     {letter: "B", pos: new vec3(-35, 5, 17.8)},
     {letter: "C", pos: new vec3(11, 3, 33)},
   ],
   steps: [
-    {letter: "A", text: "Lay seat A upside down", pos: new vec3(0, S_SEAT_T / 2, 0), rot: Q0},
-    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-S_INSET, S_SEAT_T + 21, -S_INSET), rot: Q0},
+    {letter: "A", text: "Lay seat A upside down", pos: new vec3(0, S_SEAT_T / 2, 0), rot: Q0, tip: "Holes face up"},
+    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-S_INSET, S_SEAT_T + 21, -S_INSET), rot: Q0,
+      tip: "By hand. Don't fully tighten yet"},
     {letter: "B", text: "Add second leg B", pos: new vec3(S_INSET, S_SEAT_T + 21, -S_INSET), rot: Q0},
     {letter: "B", text: "Add third leg B", pos: new vec3(-S_INSET, S_SEAT_T + 21, S_INSET), rot: Q0},
     {letter: "B", text: "Add last leg B", pos: new vec3(S_INSET, S_SEAT_T + 21, S_INSET), rot: Q0},
-    {letter: "C", text: "Slide footrest C over the legs", pos: new vec3(0, S_SEAT_T + 42 - 14, 0), rot: Q0},
+    {letter: "C", text: "Fit footrest C over legs", pos: new vec3(0, S_SEAT_T + 42 - 14, 0), rot: Q0,
+      tool: "allen", tip: "Then tighten all legs"},
   ],
-  buildPos: new vec3(24, 0, -20),
-  footprint: new vec2(32, 32),
-  flipHeight: S_SEAT_T + 42,
+  buildPos: new vec3(24, 0, -21),
+  footprint: new vec2(S_SEAT_R * 2, S_SEAT_R * 2),
+  flipHeight: S_SEAT_T + S_LEG.y,
 }
 
-// Small bookshelf: 44 W x 60 H x 22 D; two matte white side panels, three birch shelves, dowels.
-const B_H = 60
-const B_W = 44
-const B_D = 22
+// Small bookshelf: 60 W × 25 D × 90 H; two matte white side panels, three birch shelves held on
+// dowels, cam locks under the shelf ends.
+const B_H = 90
+const B_W = 60
+const B_D = 25
 const B_T = 1.8
 const B_SIDE = new vec3(B_T, B_H, B_D)
 const B_SHELF = new vec3(B_W - 2 * B_T, B_T, B_D)
-const B_SHELF_Y = [5, 30, B_H - B_T / 2]
+const B_SHELF_Y = [5, 45, B_H - B_T / 2]
 const B_SIDE_X = B_W / 2 - B_T / 2
+const B_DOWEL_Z = 8
 const PANEL_FLAT = RY(90).multiply(RZ(90))
+const sideHoles = (): Dot[] => B_SHELF_Y.flatMap((y) => [-1, 1].flatMap((sx) => [-1, 1].map((sz) =>
+  ({pos: new vec3(sx * B_T / 2, y - B_H / 2, sz * B_DOWEL_Z), n: new vec3(sx, 0, 0), r: 0.45}))))
 const BOOKSHELF: ProductDef = {
   id: "shelf", title: "Bookshelf", short: "Bookshelf", boxName: "BOOKSHELF",
+  material: "Birch & white", weightKg: 11, minutes: 20,
+  tools: [{label: "Screwdriver", included: false}],
   kinds: [
-    {letter: "A", qty: 2, shape: "box", dims: B_SIDE, color: MATTE_WHITE},
-    {letter: "B", qty: 3, shape: "box", dims: B_SHELF, color: BIRCH},
-    {letter: "C", qty: 6, shape: "pegs", dims: new vec3(3, 56, 16), color: BIRCH, pegs: {
+    {letter: "A", qty: 2, shape: "box", dims: B_SIDE, color: MATTE_WHITE, holes: sideHoles()},
+    {letter: "B", qty: 3, shape: "box", dims: B_SHELF, color: BIRCH,
+      holes: [-1, 1].flatMap((sx) => [-1, 1].map((sz) =>
+        ({pos: new vec3(sx * B_SHELF.x / 2, 0, sz * B_DOWEL_Z), n: new vec3(sx, 0, 0), r: 0.45}))),
+      cams: [-1, 1].flatMap((sx) => [-1, 1].map((sz) =>
+        ({pos: new vec3(sx * (B_SHELF.x / 2 - 3.5), B_T / 2, sz * B_DOWEL_Z), n: UP, r: 0.9})))},
+    {letter: "C", qty: 6, shape: "pegs", dims: new vec3(3, B_H - 4, 2 * B_DOWEL_Z + 2), color: BIRCH, pegs: {
       r: 0.4, len: 3, head: false,
-      build: B_SHELF_Y.flatMap((y) => [new vec3(0, y - 30, -7), new vec3(0, y - 30, 7)]),
+      build: B_SHELF_Y.flatMap((y) => [new vec3(0, y - B_H / 2, -B_DOWEL_Z), new vec3(0, y - B_H / 2, B_DOWEL_Z)]),
       buildRot: RZ(90),
       layout: [-5, -3, -1, 1, 3, 5].map((x) => new vec3(x, 0, 0)),
       layoutRot: RX(90)}},
   ],
   slots: [
-    {name: "side1", letter: "A", pos: new vec3(-35, 0.9, -12), rot: PANEL_FLAT},
-    {name: "side2", letter: "A", pos: new vec3(-19, 2.7, -12), rot: PANEL_FLAT},
+    {name: "side1", letter: "A", pos: new vec3(-38, 0.9, -22), rot: PANEL_FLAT},
+    {name: "side2", letter: "A", pos: new vec3(-21, 2.7, -22), rot: PANEL_FLAT},
     // Shingled pile: the lowest shelf nearest the user, so no shelf hides another one's centre.
-    {name: "shelf1", letter: "B", pos: new vec3(24, 0.9, 22), rot: Q0},
-    {name: "shelf2", letter: "B", pos: new vec3(24, 2.7, 8), rot: Q0},
-    {name: "shelf3", letter: "B", pos: new vec3(24, 4.5, -6), rot: Q0},
-    {name: "dowels", letter: "C", pos: new vec3(-38, 0.4, 27), rot: Q0},
+    {name: "shelf1", letter: "B", pos: new vec3(27, 0.9, 24), rot: Q0},
+    {name: "shelf2", letter: "B", pos: new vec3(27, 2.7, 10), rot: Q0},
+    {name: "shelf3", letter: "B", pos: new vec3(27, 4.5, -4), rot: Q0},
+    {name: "dowels", letter: "C", pos: new vec3(-38, 0.4, 33), rot: Q0},
   ],
   tags: [
-    {letter: "A", pos: new vec3(-27, 6, 22)},
-    {letter: "B", pos: new vec3(7, 8, 31)},
-    {letter: "C", pos: new vec3(-38, 2, 33)},
+    {letter: "A", pos: new vec3(-29, 6, 26)},
+    {letter: "B", pos: new vec3(8, 8, 33)},
+    {letter: "C", pos: new vec3(-38, 2, 39)},
   ],
   steps: [
-    {letter: "A", text: "Stand side panel A on the left", pos: new vec3(-B_SIDE_X, B_H / 2, 0), rot: Q0},
-    {letter: "C", text: "Push dowels C into panel A", pos: new vec3(-B_SIDE_X + 1.5, 30, 0), rot: Q0},
-    {letter: "B", text: "Slide bottom shelf B onto dowels", pos: new vec3(0, B_SHELF_Y[0], 0), rot: Q0},
+    {letter: "A", text: "Stand side panel A up", pos: new vec3(-B_SIDE_X, B_H / 2, 0), rot: Q0},
+    {letter: "C", text: "Push dowels C into panel A", pos: new vec3(-B_SIDE_X + 1.5, B_H / 2, 0), rot: Q0,
+      tip: "Tap them in gently"},
+    {letter: "B", text: "Add bottom shelf B", pos: new vec3(0, B_SHELF_Y[0], 0), rot: Q0,
+      tip: "Cam locks face up"},
     {letter: "B", text: "Add middle shelf B", pos: new vec3(0, B_SHELF_Y[1], 0), rot: Q0},
     {letter: "B", text: "Add top shelf B", pos: new vec3(0, B_SHELF_Y[2], 0), rot: Q0},
-    {letter: "A", text: "Close with second side panel A", pos: new vec3(B_SIDE_X, B_H / 2, 0), rot: Q0},
+    {letter: "A", text: "Close with side panel A", pos: new vec3(B_SIDE_X, B_H / 2, 0), rot: Q0,
+      tool: "screwdriver", tip: "Then turn the cam locks"},
   ],
-  buildPos: new vec3(22, 0, -33),
+  buildPos: new vec3(27, 0, -36),
   footprint: new vec2(B_W, B_D),
   flipHeight: 0,
 }
@@ -327,12 +394,57 @@ class Geo {
     this.quad(P(-x, -y, -z), P(x, -y, -z), P(x, -y, z), P(-x, -y, z), new vec3(0, -1, 0), col, flat)
   }
 
+  /** Quad with the winding turned to face n (for generated geometry of any orientation). */
+  quadOut(a: vec3, b: vec3, c: vec3, d: vec3, n: vec3, col: vec4, flat = false): void {
+    if (b.sub(a).cross(c.sub(a)).dot(n) < 0) this.quad(a, d, c, b, n, col, flat)
+    else this.quad(a, b, c, d, n, col, flat)
+  }
+
+  /** Flat disc on a surface (hole, cam lock), lifted a hair off it along n. */
+  disc(c: vec3, n: vec3, r: number, col: vec4, seg = 12): void {
+    const nn = n.normalize()
+    const up = Math.abs(nn.y) > 0.9 ? new vec3(1, 0, 0) : new vec3(0, 1, 0)
+    const u = nn.cross(up).normalize(), v = nn.cross(u).normalize()
+    const o = c.add(nn.uniformScale(0.04))
+    for (let i = 0; i < seg; i++) {
+      const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2
+      const p0 = o.add(u.uniformScale(Math.cos(a0) * r)).add(v.uniformScale(Math.sin(a0) * r))
+      const p1 = o.add(u.uniformScale(Math.cos(a1) * r)).add(v.uniformScale(Math.sin(a1) * r))
+      this.quadOut(o, p0, p1, p1, nn, col, true)
+    }
+  }
+
   // Wood board: faces split into strips along the longest axis with a subtle tint per strip
-  // (grain); end grain slightly darker.
+  // (grain); end grain slightly darker. Edges and corners are bevelled (a real board's eased edge).
   wood(c: vec3, s: vec3, col: vec4, seed: number): void {
     const axis = s.x >= s.y && s.x >= s.z ? 0 : s.y >= s.z ? 1 : 2
     const h = [s.x / 2, s.y / 2, s.z / 2]
+    const bv = Math.min(0.4, 0.3 * Math.min(h[0], h[1], h[2]))
     const unit = (i: number) => (i === 0 ? new vec3(1, 0, 0) : i === 1 ? new vec3(0, 1, 0) : new vec3(0, 0, 1))
+    const edgeCol = new vec4(col.x * 0.985, col.y * 0.975, col.z * 0.96, col.w)
+    // 12 bevelled edges.
+    for (let i = 0; i < 3; i++) {
+      for (let j = i + 1; j < 3; j++) {
+        const k = 3 - i - j
+        for (const si of [-1, 1]) {
+          for (const sj of [-1, 1]) {
+            const ei = unit(i).uniformScale(si), ej = unit(j).uniformScale(sj), ek = unit(k)
+            const lo = ek.uniformScale(-(h[k] - bv)), hi = ek.uniformScale(h[k] - bv)
+            const pi = ei.uniformScale(h[i]).add(ej.uniformScale(h[j] - bv))
+            const pj = ei.uniformScale(h[i] - bv).add(ej.uniformScale(h[j]))
+            this.quadOut(c.add(pi).add(lo), c.add(pi).add(hi), c.add(pj).add(hi), c.add(pj).add(lo),
+              ei.add(ej).normalize(), edgeCol)
+          }
+        }
+      }
+    }
+    // 8 corner facets.
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+      const P = (dx: number, dy: number, dz: number) =>
+        c.add(new vec3(sx * (h[0] - dx), sy * (h[1] - dy), sz * (h[2] - dz)))
+      const a = P(0, bv, bv), b = P(bv, 0, bv), d = P(bv, bv, 0)
+      this.quadOut(a, b, d, d, new vec3(sx, sy, sz).normalize(), edgeCol)
+    }
     for (let f = 0; f < 3; f++) {
       for (const sign of [-1, 1]) {
         const n = unit(f).uniformScale(sign)
@@ -340,7 +452,7 @@ class Geo {
         // u along the grain when the face contains it; v splits into strips.
         let ui = others[0], vi = others[1]
         if (others[1] === axis) [ui, vi] = [others[1], others[0]]
-        const U = unit(ui).uniformScale(h[ui]), V = unit(vi).uniformScale(h[vi])
+        const U = unit(ui).uniformScale(h[ui] - bv), V = unit(vi).uniformScale(h[vi] - bv)
         const base = c.add(n.uniformScale(h[f]))
         const endGrain = f === axis
         const strips = endGrain ? 1 : Math.max(2, Math.min(14, Math.round((2 * h[vi]) / 2.6)))
@@ -362,19 +474,27 @@ class Geo {
     }
   }
 
-  // Cylinder along Y centred at c, with both caps.
-  cylinder(c: vec3, r: number, h: number, col: vec4, seg = 16, seed = -1): void {
-    const lo = c.add(new vec3(0, -h / 2, 0)), hi = c.add(new vec3(0, h / 2, 0))
+  // Cylinder along Y centred at c, with both caps; bevel > 0 rounds off both rims.
+  cylinder(c: vec3, r: number, h: number, col: vec4, seg = 16, seed = -1, bevel = 0): void {
+    const b = Math.min(bevel, h / 3, r / 3)
+    const lo = c.add(new vec3(0, -h / 2 + b, 0)), hi = c.add(new vec3(0, h / 2 - b, 0))
+    const capLo = c.add(new vec3(0, -h / 2, 0)), capHi = c.add(new vec3(0, h / 2, 0))
     for (let i = 0; i < seg; i++) {
       const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2
-      const p0 = new vec3(Math.cos(a0) * r, 0, Math.sin(a0) * r)
-      const p1 = new vec3(Math.cos(a1) * r, 0, Math.sin(a1) * r)
+      const ring = (rr: number, a: number) => new vec3(Math.cos(a) * rr, 0, Math.sin(a) * rr)
+      const p0 = ring(r, a0), p1 = ring(r, a1)
       const n = new vec3(Math.cos((a0 + a1) / 2), 0, Math.sin((a0 + a1) / 2))
       const t = seed < 0 ? 1 : 0.96 + 0.04 * hash(i, seed)
       const tc = new vec4(col.x * t, col.y * t, col.z * t, col.w)
       this.quad(lo.add(p1), lo.add(p0), hi.add(p0), hi.add(p1), n, tc)
-      this.quad(hi, hi.add(p0), hi.add(p1), hi, new vec3(0, 1, 0), tc)
-      this.quad(lo, lo.add(p1), lo.add(p0), lo, new vec3(0, -1, 0), tc)
+      const q0 = ring(r - b, a0), q1 = ring(r - b, a1)
+      this.quad(capHi, capHi.add(q0), capHi.add(q1), capHi, new vec3(0, 1, 0), tc)
+      this.quad(capLo, capLo.add(q1), capLo.add(q0), capLo, new vec3(0, -1, 0), tc)
+      if (b > 0) {
+        const ec = new vec4(tc.x * 0.98, tc.y * 0.97, tc.z * 0.96, tc.w)
+        this.quadOut(hi.add(p0), hi.add(p1), capHi.add(q1), capHi.add(q0), n.add(new vec3(0, 1, 0)).normalize(), ec)
+        this.quadOut(lo.add(p0), lo.add(p1), capLo.add(q1), capLo.add(q0), n.add(new vec3(0, -1, 0)).normalize(), ec)
+      }
     }
   }
 
@@ -504,12 +624,80 @@ function frameBars(s: number, bar: number): {c: vec3, size: vec3}[] {
   ]
 }
 
+const HOLE_COL = new vec4(0.16, 0.11, 0.07, 1)
+const SLOT_COL = new vec4(0.35, 0.36, 0.4, 1)
+
 function partGeo(k: KindDef, layout: boolean, seed: number): Geo {
   const g = new Geo()
   if (k.shape === "box") g.wood(vec3.zero(), k.dims, k.color, seed)
-  else if (k.shape === "cyl") g.cylinder(vec3.zero(), k.dims.x / 2, k.dims.y, k.color, 28, seed)
+  else if (k.shape === "cyl") g.cylinder(vec3.zero(), k.dims.x / 2, k.dims.y, k.color, 32, seed, 0.6)
   else if (k.shape === "frame") for (const b of frameBars(k.dims.x, k.dims.y)) g.wood(b.c, b.size, k.color, seed + b.c.x)
   else if (k.pegs) return pegsGeo(k.pegs, k.color, layout)
+  // Pre-drilled holes where the next part goes, cam locks, and the leg's threaded stud.
+  for (const h of k.holes ?? []) g.disc(h.pos, h.n, h.r, HOLE_COL)
+  for (const cm of k.cams ?? []) {
+    g.disc(cm.pos, cm.n, cm.r, STEEL, 16)
+    g.box(cm.pos.add(cm.n.uniformScale(0.07)), cm.r * 1.4, 0.02, 0.18, SLOT_COL, true)
+  }
+  if (k.stud) {
+    g.cylinder(new vec3(0, -k.dims.y / 2 - k.stud / 2, 0), 0.45, k.stud, STEEL, 10)
+    g.disc(new vec3(0, -k.dims.y / 2, 0), new vec3(0, -1, 0), 1.1, STEEL, 12)
+  }
+  return g
+}
+
+/** The finished piece, assembled and standing upright (product-local, floor at y = 0). */
+function productGeo(p: ProductDef): Geo {
+  const g = new Geo()
+  const kindOf = (l: string) => p.kinds.find((k) => k.letter === l) as KindDef
+  p.steps.forEach((s, i) => g.append(partGeo(kindOf(s.letter), false, i * 3.7 + 1), s.rot, s.pos))
+  if (p.flipHeight <= 0) return g
+  const out = new Geo()
+  out.append(g, RX(180), new vec3(0, p.flipHeight, 0))
+  return out
+}
+
+/** Axis-aligned bounds of a geometry: [min, max]. */
+function geoBounds(g: Geo): [vec3, vec3] {
+  let lo = new vec3(1e9, 1e9, 1e9), hi = new vec3(-1e9, -1e9, -1e9)
+  for (let i = 0; i < g.data.length; i += 10) {
+    const x = g.data[i], y = g.data[i + 1], z = g.data[i + 2]
+    lo = new vec3(Math.min(lo.x, x), Math.min(lo.y, y), Math.min(lo.z, z))
+    hi = new vec3(Math.max(hi.x, x), Math.max(hi.y, y), Math.max(hi.z, z))
+  }
+  return [lo, hi]
+}
+
+/** Real W × D × H of the assembled piece in cm, measured from its geometry (studs/bolts excluded). */
+export function productSize(p: ProductDef): vec3 {
+  const g = new Geo()
+  const kindOf = (l: string) => p.kinds.find((k) => k.letter === l) as KindDef
+  p.steps.forEach((s) => {
+    const k = kindOf(s.letter)
+    if (k.pegs) return
+    const plain = new Geo()
+    if (k.shape === "box") plain.box(vec3.zero(), k.dims.x, k.dims.y, k.dims.z, k.color)
+    else if (k.shape === "cyl") plain.cylinder(vec3.zero(), k.dims.x / 2, k.dims.y, k.color, 32)
+    else for (const b of frameBars(k.dims.x, k.dims.y)) plain.box(b.c, b.size.x, b.size.y, b.size.z, k.color)
+    g.append(plain, s.rot, s.pos)
+  })
+  const [lo, hi] = geoBounds(g)
+  return hi.sub(lo)
+}
+
+/** Small icon of a tool for the step card, in the XY plane (about 3 cm wide). */
+function toolGeo(t: ToolId): Geo {
+  const g = new Geo()
+  if (t === "allen") {
+    // L-shaped hex key.
+    g.box(new vec3(0.3, 0, 0), 3.0, 0.42, 0.42, STEEL, true)
+    g.box(new vec3(-1.0, 0.75, 0), 0.42, 1.5, 0.42, STEEL, true)
+  } else {
+    // Screwdriver: handle + shaft + tip.
+    g.box(new vec3(-0.85, 0, 0), 1.7, 0.8, 0.8, AMBER, true)
+    g.box(new vec3(0.75, 0, 0), 1.5, 0.22, 0.22, STEEL, true)
+    g.box(new vec3(1.6, 0, 0), 0.25, 0.4, 0.08, STEEL, true)
+  }
   return g
 }
 
@@ -660,7 +848,7 @@ interface Tween {
   done?: () => void
 }
 
-export type Phase = "splash" | "chooser" | "scanning" | "inventory" | "build" | "complete"
+export type Phase = "splash" | "chooser" | "scanning" | "product" | "inventory" | "build" | "complete"
 
 /** Snapshot of the flow, for LEAF tests and debugging. */
 export interface FlatpackState {
@@ -702,6 +890,15 @@ export interface FlatpackState {
   pinchHintText: string
   hoveredParts: string[]       // parts currently highlighted by a hover
   hoverHighlight: number       // strongest hover highlight on a layout part (0..1)
+  productCardVisible: boolean  // the product card right after the scan
+  productCardTitle: string
+  productCardSize: string      // "45 × 45 × 50 cm"
+  productCardInfo: string[]    // material · weight, time · people
+  productCardTools: string     // "Allen key 4 mm · included"
+  productModelVisible: boolean // the turning 3D preview of the finished piece
+  stepToolVisible: boolean     // the tool icon on the step card
+  stepToolText: string         // "Allen key" (empty when the step needs no tool)
+  stepFooterText: string       // tool + tip line on the step card
 }
 
 export interface InventoryEntry {
@@ -760,6 +957,20 @@ export class FlatpackController extends BaseScriptComponent {
   private hintText!: Text
   private invCard!: SceneObject
   private completeCard!: SceneObject
+  private productCard!: SceneObject
+  private pcTitle!: Text
+  private pcSize!: Text
+  private pcInfo1!: Text
+  private pcInfo2!: Text
+  private pcTools!: Text
+  private pcSpin!: SceneObject
+  private pcMesh!: SceneObject
+  private pcMeshVisual!: RenderMeshVisual
+  private stepFooter!: SceneObject
+  private stepToolIcon!: SceneObject
+  private stepToolVisual!: RenderMeshVisual
+  private stepFooterText!: Text
+  private pcAngle = 0
   private completeText!: Text
 
   private clickEmitter!: SceneObject
@@ -779,6 +990,8 @@ export class FlatpackController extends BaseScriptComponent {
   private hitSession: HitTestSession | null = null
   private probeTimer = 0
   private areaSet = false
+  private placedFrom = vec3.zero()   // eye position / view direction of the last area placement
+  private placedDir = new vec3(0, 0, -1)
   private scanT = -1
   private scanCount = 0
   private step = 0
@@ -816,7 +1029,10 @@ export class FlatpackController extends BaseScriptComponent {
     this.arrowMat = add(GLOW_MAT)
     this.outlineMat = add(GLOW_MAT)
     this.bracketMat = add(GLOW_MAT)
-    this.logoMat = LOGO_MAT
+    // The logo PNG has a transparent background: draw it with alpha blending.
+    this.logoMat = LOGO_MAT.clone()
+    this.logoMat.mainPass.blendMode = BlendMode.Normal
+    this.logoMat.mainPass.baseTex = LOGO_TEX
 
     this.areaRoot = obj(this.root, "FP_WorkArea")
     this.buildBox()
@@ -986,8 +1202,18 @@ export class FlatpackController extends BaseScriptComponent {
     plate(this.card, CARD_W, CARD_H, PLATE)
     this.counterText = txt(obj(this.card, "FP_Counter", new vec3(0, CARD_H / 2 - 1.9, 0.5)), "Step 1/7", 70,
       CARD_W - 3, 2.4, DIM_CYAN, 600)
-    this.instructionText = txt(obj(this.card, "FP_Instruction", new vec3(0, -1.1, 0.5)), "", 92, CARD_W - 3, 5.8,
-      WHITE, 700, true)
+    this.instructionText = txt(obj(this.card, "FP_Instruction", new vec3(0, 0.3, 0.5)), "", 92, CARD_W - 3, 5,
+      WHITE, 700)
+    // Always one line: a long instruction shrinks instead of wrapping into the footer.
+    this.instructionText.horizontalOverflow = HorizontalOverflow.Shrink
+    // Footer: tool icon + "Allen key · tip" (or just the tip) when the step needs it.
+    this.stepFooter = obj(this.card, "FP_StepFooter", new vec3(0, -CARD_H / 2 + 1.8, 0.5))
+    this.stepToolIcon = obj(this.stepFooter, "FP_StepToolIcon", new vec3(-CARD_W / 2 + 3, 0, 0.3))
+    this.stepToolVisual = visual(this.stepToolIcon, toolGeo("allen").mesh(), PART_MAT)
+    this.stepFooterText = txt(obj(this.stepFooter, "FP_StepFooterText"), "", 66, FOOTER_W, 2.4, AMBER, 600)
+    this.stepFooterText.horizontalAlignment = HorizontalAlignment.Left
+    this.stepFooterText.horizontalOverflow = HorizontalOverflow.Shrink
+    this.stepFooter.enabled = false
     this.doneBtn = obj(this.card, "FP_DoneButton", new vec3(CARD_W / 2 + 1.2 + BTN_D / 2, 0, 0.5))
     this.pinchButton(this.doneBtn, "Done", new vec3(BTN_D, BTN_D, 1), "Primary", () => this.pressDone(), "Round")
     this.card.enabled = false
@@ -1001,8 +1227,28 @@ export class FlatpackController extends BaseScriptComponent {
     // Inventory: one line + Start.
     this.invCard = obj(this.hud, "FP_InventoryCard")
     plate(this.invCard, CARD_W, CARD_H, PLATE)
-    txt(obj(this.invCard, "FP_InventoryText", new vec3(0, 0, 0.5)), "Check your parts", 110, CARD_W - 3, 4, WHITE,
+    txt(obj(this.invCard, "FP_InventoryText", new vec3(0, 1.2, 0.5)), "What's in the box", 110, CARD_W - 3, 4, WHITE,
       700)
+    txt(obj(this.invCard, "FP_InventorySub", new vec3(0, -2.6, 0.5)), "Find each letter on the floor", 66,
+      CARD_W - 3, 2.4, DIM_CYAN, 500)
+
+    // Product card, right after the scan: the whole product at a glance.
+    this.productCard = obj(this.hud, "FP_ProductCard", new vec3(0, PC_LIFT, 0))
+    plate(this.productCard, PC_W, PC_H, PLATE, 1.6)
+    const col = (y: number) => new vec3(PC_TEXT_X, y, 0.5)
+    this.pcTitle = txt(obj(this.productCard, "FP_PCTitle", col(5.8)), "", 120, PC_TEXT_W, 4.2, WHITE, 700)
+    this.pcSize = txt(obj(this.productCard, "FP_PCSize", col(1.9)), "", 92, PC_TEXT_W, 3.2, WHITE, 600)
+    this.pcInfo1 = txt(obj(this.productCard, "FP_PCInfo1", col(-1.5)), "", 66, PC_TEXT_W, 2.4, DIM_CYAN, 500)
+    this.pcInfo2 = txt(obj(this.productCard, "FP_PCInfo2", col(-4.0)), "", 66, PC_TEXT_W, 2.4, DIM_CYAN, 500)
+    this.pcTools = txt(obj(this.productCard, "FP_PCTools", col(-6.7)), "", 66, PC_TEXT_W, 2.4, AMBER, 600)
+    // Turning 3D preview of the finished piece on the left.
+    const holder = obj(this.productCard, "FP_ProductModel", new vec3(-PC_W / 2 + 8.5, 1.2, 7))
+    this.pcSpin = obj(holder, "Spin")
+    this.pcMesh = obj(this.pcSpin, "Mesh")
+    this.pcMeshVisual = visual(this.pcMesh, new Geo().mesh(), PART_MAT)
+    this.pinchButton(obj(this.productCard, "FP_BoxButton", new vec3(0, -PC_H / 2 - 4, 0.5)), "What's in the box",
+      new vec3(20, 5, 1), "Primary", () => this.showInventory(), "Capsule")
+    this.productCard.enabled = false
     this.pinchButton(obj(this.invCard, "FP_StartButton", new vec3(CARD_W / 2 + 1.2 + BTN_D / 2, 0, 0.5)), "Start",
       new vec3(BTN_D, BTN_D, 1), "Primary", () => this.startBuild(), "Round")
     this.invCard.enabled = false
@@ -1181,6 +1427,8 @@ export class FlatpackController extends BaseScriptComponent {
     const flat = new vec3(f.x, 0, f.z)
     const d = flat.length > 0.01 ? flat.normalize() : new vec3(0, 0, -1)
     const y = this.floorFound ? this.floorY : o.y - FLOOR_FALLBACK
+    this.placedFrom = o
+    this.placedDir = d
     const pos = new vec3(o.x + d.x * AREA_DIST, y, o.z + d.z * AREA_DIST)
     const t = this.areaRoot.getTransform()
     t.setWorldPosition(pos)
@@ -1194,6 +1442,23 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   /** Floor height from World Query: a ray from the eye through the work area spot. */
+  /**
+   * Before the scan the splash + box follow the user: if the eye has moved or turned noticeably
+   * since the area was placed, place it again in front of them and look for the floor anew.
+   */
+  private followEye(): void {
+    const ct = this.cam.getTransform()
+    const o = ct.getWorldPosition()
+    const f = ct.getWorldRotation().multiplyVec3(new vec3(0, 0, -1))
+    const flat = new vec3(f.x, 0, f.z)
+    if (flat.length < 0.01) return
+    const turned = flat.normalize().dot(this.placedDir) < Math.cos(deg(12))
+    if (o.distance(this.placedFrom) < 15 && !turned) return
+    this.floorFound = false
+    this.probeTimer = 0
+    this.placeArea()
+  }
+
   private probeFloor(dt: number): void {
     if (!this.hitSession || this.areaSet) return
     this.probeTimer -= dt
@@ -1265,11 +1530,41 @@ export class FlatpackController extends BaseScriptComponent {
     this.scanBar.enabled = false
     this.scanCount++
     this.chimeAudio.play(1)
-    this.showInventory()
+    this.showProductCard()
   }
 
-  /** Parts fly out of the box and lie down on the floor with their letter tags. */
+  /** The product card: turning 3D preview, name, size, material, weight, time, people, tools. */
+  private showProductCard(): void {
+    const p = this.product
+    this.phase = "product"
+    this.scanHint.enabled = false
+    const sz = productSize(p)
+    const r = (v: number) => Math.round(v)
+    this.pcTitle.text = p.title
+    this.pcSize.text = `${r(sz.x)} × ${r(sz.z)} × ${r(sz.y)} cm`
+    this.pcInfo1.text = `${p.material} · ${p.weightKg} kg`
+    this.pcInfo2.text = `${p.minutes} min · 1 person`
+    this.pcTools.text = p.tools.map((t) => `${t.label} · ${t.included ? "included" : "not included"}`).join("\n")
+    // Finished piece, centred on its bounds and scaled to fit the card.
+    const g = productGeo(p)
+    const [lo, hi] = geoBounds(g)
+    const size = hi.sub(lo)
+    const s = Math.min(PC_MODEL_CM / Math.max(size.x, size.z), PC_MODEL_H_CM / size.y)
+    this.pcMeshVisual.mesh = g.mesh()
+    const mt = this.pcMesh.getTransform()
+    mt.setLocalScale(vec3.one().uniformScale(s))
+    mt.setLocalPosition(lo.add(hi).uniformScale(-0.5 * s))
+    this.pcAngle = 0
+    this.productCard.enabled = true
+    this.invCard.enabled = false
+    this.card.enabled = false
+    this.completeCard.enabled = false
+  }
+
+  /** "What's in the box": parts fly out of the box and lie down on the floor with their letter tags. */
   private showInventory(): void {
+    if (this.phase !== "product") return
+    this.productCard.enabled = false
     this.phase = "inventory"
     this.layoutRoot.enabled = true
     this.buildRoot.enabled = true
@@ -1533,6 +1828,14 @@ export class FlatpackController extends BaseScriptComponent {
     const s = this.product.steps[this.step]
     this.counterText.text = `Step ${this.step + 1}/${this.product.steps.length}`
     this.instructionText.text = s.text
+    // Tool + tip footer.
+    const toolName = s.tool ? TOOL_NAMES[s.tool] : ""
+    this.stepFooterText.text = toolName && s.tip ? `${toolName} · ${s.tip}` : toolName || (s.tip ? `Tip: ${s.tip}` : "")
+    this.stepFooter.enabled = this.stepFooterText.text.length > 0
+    this.stepToolIcon.enabled = !!s.tool
+    if (s.tool) this.stepToolVisual.mesh = toolGeo(s.tool).mesh()
+    const left = -CARD_W / 2 + (s.tool ? 5 : 1.5)
+    this.stepFooterText.getSceneObject().getTransform().setLocalPosition(new vec3(left + FOOTER_W / 2, 0, 0))
     const g = this.ghosts[this.step]
     g.enabled = true
     this.ghostAlpha[this.step] = 0
@@ -1653,8 +1956,14 @@ export class FlatpackController extends BaseScriptComponent {
 
   private update(dt: number): void {
     this.clock += dt
+    if (this.phase === "product") {
+      // The finished piece turns slowly, tipped a little toward the user.
+      this.pcAngle = (this.pcAngle + PC_SPIN_DEG_S * dt) % 360
+      this.pcSpin.getTransform().setLocalRotation(RX(16).multiply(RY(this.pcAngle)))
+    }
     if (this.phase === "splash" || this.phase === "chooser") {
       if (!this.areaSet) {
+        this.followEye()
         this.probeFloor(dt)
       }
       // Viewfinder brackets breathe to invite the pinch.
@@ -1857,6 +2166,15 @@ export class FlatpackController extends BaseScriptComponent {
       pinchHintText: this.pinchHintText.text,
       hoveredParts: this.parts.filter((p) => p.hover > 0 && !p.placed).map((p) => p.name),
       hoverHighlight: this.parts.reduce((m, p) => Math.max(m, p.placed ? 0 : p.hl), 0),
+      productCardVisible: this.productCard.isEnabledInHierarchy,
+      productCardTitle: this.pcTitle.text,
+      productCardSize: this.pcSize.text,
+      productCardInfo: [this.pcInfo1.text, this.pcInfo2.text],
+      productCardTools: this.pcTools.text,
+      productModelVisible: this.pcMesh.isEnabledInHierarchy && this.pcMeshVisual.mesh !== null,
+      stepToolVisible: this.stepToolIcon.isEnabledInHierarchy,
+      stepToolText: building && cur && cur.tool ? TOOL_NAMES[cur.tool] : "",
+      stepFooterText: this.stepFooter.isEnabledInHierarchy ? this.stepFooterText.text : "",
     }
   }
 
@@ -1882,6 +2200,11 @@ export class FlatpackController extends BaseScriptComponent {
   getGhostWorldPosition(): vec3 {
     return this.phase === "build" && this.step < this.ghosts.length
       ? this.ghosts[this.step].getTransform().getWorldPosition() : vec3.zero()
+  }
+
+  /** A build-local point in world space. */
+  getBuildWorldPoint(p: vec3): vec3 {
+    return this.buildRoot.getTransform().getWorldTransform().multiplyPoint(p)
   }
 
   getTargetWorldPosition(stepIndex: number): vec3 {
@@ -1930,6 +2253,12 @@ export class FlatpackController extends BaseScriptComponent {
 
   getCameraWorldPosition(): vec3 {
     return this.cam.getTransform().getWorldPosition()
+  }
+
+  /** Horizontal unit direction the eye looks along (cameras look down their local -Z). */
+  getCameraForward(): vec3 {
+    const b = this.cam.getTransform().back
+    return new vec3(b.x, 0, b.z).normalize()
   }
 
   /** Build position in the area frame (x < 0 is the user's left). */

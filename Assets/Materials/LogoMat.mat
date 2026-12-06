@@ -49,18 +49,6 @@
     - Port_WorldTangent_N004:
         typeIdx: 4
         value: {x: 0.000000, y: 0.000000, z: 1.000000}
-    - baseTex:
-        typeIdx: 9
-        value:
-          id: f18a23e6-ee96-457c-b0a5-2e9f0020f844
-          sampler:
-            filteringMode: Trilinear
-            wrapModeU: Repeat
-            wrapModeV: Repeat
-            wrapModeW: Repeat
-            borderColor: {x: 1.000000, y: 1.000000, z: 1.000000, w: 1.000000}
-            mipmaps: false
-          type: Texture2D
   DepthWrite: false
   DepthTest: true
   DepthFunction: LessEqual
@@ -79,7 +67,8 @@
     - NODE_69_DROPLIST_ITEM 0
     - NODE_76_DROPLIST_ITEM 0
     - NODE_38_DROPLIST_ITEM 1
-  BlendMode: Disabled
+    - ENABLE_BASE_TEX
+  BlendMode: Normal
   Properties:
     PreviewEnabled:
       typeIdx: 0
@@ -87,6 +76,18 @@
     baseColor:
       typeIdx: 5
       value: {x: 1.000000, y: 1.000000, z: 1.000000, w: 1.000000}
+    baseTex:
+      typeIdx: 9
+      value:
+        id: f18a23e6-ee96-457c-b0a5-2e9f0020f844
+        sampler:
+          filteringMode: Trilinear
+          wrapModeU: Repeat
+          wrapModeV: Repeat
+          wrapModeW: Repeat
+          borderColor: {x: 1.000000, y: 1.000000, z: 1.000000, w: 1.000000}
+          mipmaps: false
+        type: Texture2D
     uv2Offset:
       typeIdx: 3
       value: {x: 0.000000, y: 0.000000}

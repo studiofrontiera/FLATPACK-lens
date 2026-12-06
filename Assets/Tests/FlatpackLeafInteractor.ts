@@ -29,19 +29,29 @@ export class FlatpackLeafInteractor extends DefaultLeafInteractor {
     }
   }
 
-  /** Scan stand-in: pinch the box label, then wait for the parts to land on the floor. */
+  /** Scan stand-in: pinch the box label -> product card -> "What's in the box" -> parts on the floor. */
   async scanBox(): Promise<void> {
     await this.press("FP_BoxLabel", 100)
-    await this.waitPhase("inventory")
-    await sleep(2200)
+    await this.waitPhase("product")
+    await this.openBox()
   }
 
-  /** Chooser fallback: "Choose what to build" (from the splash) -> product button -> inventory. */
+  /** Chooser fallback: "Choose what to build" (from the splash) -> product button -> card -> inventory. */
   async choose(id: string): Promise<void> {
     if (fp().getState().phase === "splash") await this.press("FP_ChooseButton", 500)
     await this.waitPhase("chooser")
     await this.press(`FP_Choose_${id}`, 100)
-    await this.waitPhase("inventory")
+    await this.waitPhase("product")
+    await this.openBox()
+  }
+
+  /** Product card "What's in the box" -> the parts fly out and land on the floor. */
+  async openBox(): Promise<void> {
+    // The UIKit button finishes setting up a frame or two after the card appears.
+    const t0 = getTime()
+    while (!findInteractablesByName("FP_BoxButton", undefined, true)[0] && getTime() - t0 < 2) await sleep(100)
+    await this.press("FP_BoxButton", 100)
+    await this.waitPhase("inventory", 2000)
     await sleep(2200)
   }
 
