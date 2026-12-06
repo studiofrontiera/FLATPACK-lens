@@ -1,5 +1,5 @@
 // Done criterion 3 (part path): dropping the right part on its ghost advances the step + click.
-// Uses a real InteractionKit drag of the tray part toward the ghost.
+// Uses a real InteractionKit drag of the layout part (leg B) toward the ghost.
 import {Scenario} from "Leaf.lspkg/Scenarios/scenario/Scenario"
 import {expect} from "Leaf.lspkg/Utils/common/Expect"
 import {sleep} from "Leaf.lspkg/Utils/common/Utils"
@@ -15,7 +15,7 @@ export class StepAdvanceCorrectPartScenario extends Scenario {
     await it.pressDone() // step 1 (tabletop) via Done; step 2 expects a leg
 
     const s0 = c.getState()
-    expect(s0.ghostType).toBe("leg")
+    expect(s0.ghostType).toBe("B")
     const from = c.getPartWorldPosition("leg1")
     const to = c.getGhostWorldPosition()
     await it.dragPartTo("leg1", () => c.getGhostWorldPosition(), 3000)

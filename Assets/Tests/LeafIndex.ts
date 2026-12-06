@@ -8,6 +8,12 @@ import {StepAdvanceCorrectPartScenario} from "./StepAdvanceCorrectPartScenario"
 import {StepAdvanceDoneScenario} from "./StepAdvanceDoneScenario"
 import {TrayPartsVisibleScenario} from "./TrayPartsVisibleScenario"
 import {WrongPartScenario} from "./WrongPartScenario"
+import {ScanStandInScenario} from "./ScanStandInScenario"
+import {InventoryLettersScenario} from "./InventoryLettersScenario"
+import {TableFullBuildScenario} from "./TableFullBuildScenario"
+import {StoolFullBuildScenario} from "./StoolFullBuildScenario"
+import {ShelfFullBuildScenario} from "./ShelfFullBuildScenario"
+import {BuildAnotherScenario} from "./BuildAnotherScenario"
 
 @component
 export class LeafIndex extends BaseScriptComponent {
@@ -21,5 +27,11 @@ export class LeafIndex extends BaseScriptComponent {
     {id: "flatpack-completion-total-time", typename: CompletionScenario.getTypeName()},
     {id: "flatpack-done-hover-then-pinch", typename: DoneHoverPinchScenario.getTypeName()},
     {id: "flatpack-tray-parts-visible", typename: TrayPartsVisibleScenario.getTypeName()},
+    {id: "flatpack-scan-stand-in", typename: ScanStandInScenario.getTypeName()},
+    {id: "flatpack-inventory-letters", typename: InventoryLettersScenario.getTypeName()},
+    {id: "flatpack-table-full-build", typename: TableFullBuildScenario.getTypeName()},
+    {id: "flatpack-stool-full-build", typename: StoolFullBuildScenario.getTypeName()},
+    {id: "flatpack-shelf-full-build", typename: ShelfFullBuildScenario.getTypeName()},
+    {id: "flatpack-build-another", typename: BuildAnotherScenario.getTypeName()},
   ]
 }

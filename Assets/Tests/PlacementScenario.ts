@@ -1,4 +1,5 @@
-// Done criterion 1: pinching places the work surface in front of me; the tray appears at its left.
+// Done criterion 1: the flat-pack box sits on the floor in front of me; scanning it lays the work
+// area out ahead with the parts on the floor at its left, all inside one field of view.
 import {Scenario} from "Leaf.lspkg/Scenarios/scenario/Scenario"
 import {expect} from "Leaf.lspkg/Utils/common/Expect"
 import {findSceneObjectByName, sleep} from "Leaf.lspkg/Utils/common/Utils"
@@ -11,10 +12,26 @@ export class PlacementScenario extends Scenario {
     const c = fp()
     const before = c.getState()
     expect(before.placed).toBe(false)
+    expect(before.phase).toBe("splash")
     expect(before.reticleVisible).toBe(true)
-    expect(findSceneObjectByName("FP_WorkArea").enabled).toBe(false)
+    expect(before.boxVisible).toBe(true)
+    expect(before.splashVisible).toBe(true)
+    expect(before.trayVisible).toBe(false)
+    // No part is out of the box yet.
+    for (const n of c.getPartNames()) {
+      expect(findSceneObjectByName(`FP_Part_${n}`).isEnabledInHierarchy).toBe(false)
+    }
 
-    await new FlatpackLeafInteractor().placeSurface()
+    // The box: on the floor, in front of the user, within a step or two.
+    const cam = c.getCameraWorldPosition()
+    const box = c.getBoxWorldPosition()
+    const boxHoriz = new vec3(box.x - cam.x, 0, box.z - cam.z).length
+    expect(boxHoriz).toBeGreaterThan(60)
+    expect(140).toBeGreaterThan(boxHoriz)
+    expect(cam.z - box.z).toBeGreaterThan(30)
+    expect(2).toBeGreaterThan(Math.abs(box.y - c.getFloorY()))
+
+    await new FlatpackLeafInteractor().begin("table")
 
     const s = c.getState()
     expect(s.placed).toBe(true)
@@ -22,27 +39,26 @@ export class PlacementScenario extends Scenario {
     expect(findSceneObjectByName("FP_WorkArea").enabled).toBe(true)
     expect(s.trayVisible).toBe(true)
 
-    // In front of the user, within reach, below eye level.
-    const cam = c.getCameraWorldPosition()
+    // Work area in front of the user, within reach, on the floor below eye level.
     const mat = c.getMatWorldPosition()
     const horiz = new vec3(mat.x - cam.x, 0, mat.z - cam.z).length
-    expect(horiz).toBeGreaterThan(39)
-    expect(120.5).toBeGreaterThan(horiz)
+    expect(horiz).toBeGreaterThan(60)
+    expect(140).toBeGreaterThan(horiz)
     expect(cam.y - mat.y).toBeGreaterThan(30)
-    // Camera starts looking down -Z: mat is in front (negative z).
+    // Camera starts looking down -Z: the area is in front (negative z).
     expect(cam.z - mat.z).toBeGreaterThan(30)
 
-    // Tray at the left of the build (mat frame: +Z toward user, -X = user's left), raised.
+    // Parts lie on the floor at the left of the build (area frame: -X = user's left).
     const tray = c.getTrayInMatFrame()
     const build = c.getBuildInMatFrame()
     expect(0).toBeGreaterThan(tray.x)
     expect(build.x - 20).toBeGreaterThan(tray.x)
-    expect(tray.y).toBeGreaterThan(10)
+    expect(8).toBeGreaterThan(Math.abs(tray.y))
 
-    // Build (finished-table extent) + every tray part fit one Specs field of view (~32 x 37 deg)
+    // Build (finished-piece extent) + every layout part fit one Specs field of view (~32 x 37 deg)
     // from the user's eye.
     const fov = angularExtent(c.getLayoutPoints(), cam)
-    print(`[FLATPACK-LEAF] placement ok: horiz=${horiz.toFixed(1)} drop=${(cam.y - mat.y).toFixed(1)} trayX=${tray.x.toFixed(1)} buildX=${build.x.toFixed(1)} fov=${fov.w.toFixed(1)}x${fov.h.toFixed(1)}deg`)
+    print(`[FLATPACK-LEAF] placement ok: box=${boxHoriz.toFixed(1)} horiz=${horiz.toFixed(1)} drop=${(cam.y - mat.y).toFixed(1)} trayX=${tray.x.toFixed(1)} buildX=${build.x.toFixed(1)} fov=${fov.w.toFixed(1)}x${fov.h.toFixed(1)}deg`)
     expect(32).toBeGreaterThan(fov.w)
     expect(37).toBeGreaterThan(fov.h)
   }

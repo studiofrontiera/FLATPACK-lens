@@ -41,7 +41,7 @@ export class DoneHoverPinchScenario extends Scenario {
     expect(s1.placedParts.length).toBe(s0.placedParts.length + 1)
 
     // Two pinches back to back on a leg step: still one step and one leg (cooldown + in-flight guard).
-    expect(s1.ghostType).toBe("leg")
+    expect(s1.ghostType).toBe("B")
     await it.trigger(btn)
     await it.trigger(btn)
     await sleep(1200)

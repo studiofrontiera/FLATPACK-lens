@@ -1,13 +1,16 @@
-// FLATPACK — AR side-table assembly guide for Specs.
+// FLATPACK by FRONTIERA: AR flat-pack assembly guide for Specs.
 //
-// One controller builds the whole experience at runtime from procedural meshes
-// at real scale (centimetres):
-//   placement reticle -> work mat + parts tray -> 7 guided steps (ghost + arrow +
-//   instruction card + Done button) -> completion card with total time.
+// One controller builds the whole experience at runtime from procedural meshes at real scale (cm):
+//   splash + flat-pack box on the floor -> pinch the box label (scan stand-in) or "Choose what to
+//   build" -> parts fly out of the box and lay out on the floor with letter tags ("What's in the
+//   box") -> guided steps (ghost at the target, arrow from the lettered part, short card + Done)
+//   -> assembled piece + completion card -> "Build another".
 //
-// Stand-in (per the design brief): the real version would recognise real parts.
-// Here the parts are VIRTUAL, sitting in a floating tray; the user grabs one
-// (InteractionKit grab) and drops it on its ghost, or pinches Done.
+// Stand-in (per the design brief): a real version would scan the code on a real box and recognise
+// real parts. Here the box and parts are virtual; pinching the label counts as a scan.
+//
+// Products are data (ProductDef): part kinds with letters and quantities, floor layout slots,
+// and steps with target poses. One step engine runs all of them.
 
 import {Interactable} from "InteractionKit.lspkg/Components/Interaction/Interactable/Interactable"
 import {TargetingMode} from "InteractionKit.lspkg/Core/Interactor/Interactor"
@@ -19,74 +22,63 @@ import {System3} from "UIKit.lspkg/Scripts/Themes/System-3.0/System3"
 import {ThemeService} from "UIKit.lspkg/Scripts/Themes/ThemeService"
 import {RoundedRectangle} from "UIKit.lspkg/Scripts/Visuals/RoundedRectangle/RoundedRectangle"
 
-// Vertex-coloured unlit material (Vertex Color = Base Color). Shading is baked
-// into vertex colours so the parts read as 3D without scene lights.
+// Vertex-coloured unlit material: shading and wood grain are baked into vertex colours.
 const PART_MAT = requireAsset("../Materials/PartVC.mat") as Material
 const GLOW_MAT = requireAsset("../Materials/GhostGlow.mat") as Material
 const CLICK_SFX = requireAsset("../Audio/click.wav") as AudioTrackAsset
 const ERROR_SFX = requireAsset("../Audio/error.wav") as AudioTrackAsset
+const CHIME_SFX = requireAsset("../Audio/chime.wav") as AudioTrackAsset
+// Unlit + base texture (the FRONTIERA logo), alpha blended.
+const LOGO_MAT = requireAsset("../Materials/LogoMat.mat") as Material
+const LOGO_ASPECT = 1380 / 345
 
-// ─── Placement ──────────────────────────────────────────────────────────────
-// DeviceTracking(World) puts the head at the origin at session start. The work
-// surface is a virtual plane SURFACE_DROP_CM below the eyes (user kneeling at a
-// floor / low table). The reticle sits where the gaze meets that plane.
-const SURFACE_DROP_CM = 50
-// The finished table is 40 x 47 cm at real scale: it alone spans ~27 deg at 1.1 m. The surface
-// lands ~1.1 m out so the build AND the tray fit one Specs field of view (~32 x 37 deg).
-const PLACE_DEFAULT_DIST = 100
-const PLACE_MIN_DIST = 70
-const PLACE_MAX_DIST = 110
+// ─── Floor + work area ──────────────────────────────────────────────────────
+// The box and the work area sit on the real floor (World Query hit test along the gaze line to
+// the work area; FLOOR_FALLBACK below the eyes when nothing is hit). Area frame: origin on the
+// floor at the work area centre, +Z toward the user, +X the user's right.
+const FLOOR_FALLBACK = 150
+const AREA_DIST = 120            // horizontal eye -> work area centre: build + layout fit one view
+const BOX_POS = new vec3(0, 0, -6)
+const BOX_W = 56
+const BOX_H = 9
+const BOX_D = 46
+const SPLASH_POS = new vec3(0, 58, -40)
 
-// ─── Work surface + layout (mat-local: +Z toward the user, +X user's right) ──
-const MAT_W = 80
-const MAT_D = 60
-const MAT_T = 0.4
-const BUILD_POS = new vec3(8, MAT_T / 2, 0)     // build sits right of centre; tray on the left
-// Parts rack behind-left of the build, 12 cm up. Being farther away than the build it costs
-// little view angle; it shows left of and through the open table frame. Laid out so that, from
-// the user's eye, the centre of every part still in the rack is unobstructed (a ray grab or a
-// pinch lands on it): tabletop standing at the back, shelf standing back-right (seen through the
-// frame), four legs upright in a spaced row in front-left of the tabletop, bolts in front.
-// Boards lean back toward the user.
-const TRAY_POS = new vec3(-14, 12, -52)
-const TRAY_YAW_DEG = 0
-const BOARD_LEAN_DEG = 10
-const TRAY_W = 70
-const TRAY_D = 40
-const TRAY_DX = 10                              // plate centre offset to the right
-const TRAY_DZ = 7                               // plate centre offset toward the user
-const CARD_POS = new vec3(0, 60, -30) // above and behind the build, clear of the rack
-const CARD_W = 34
-const CARD_H = 11
-const DONE_D = 8
-// Mistake hint overlays the instruction card (always in view, never occluded by parts).
-const HINT_POS = CARD_POS.add(new vec3(0, 0, 1.5))
+// ─── Follow card (step / inventory / completion) ────────────────────────────
+// Rides at the top of the view (~1 m out) and glides after the head with a dead zone, so it never
+// covers the work and never competes with it for the field of view.
+const HUD_DIST = 100
+const HUD_PITCH_DEG = 15.5
+const HUD_DEADZONE_DEG = 4
+const HUD_RATE = 4
+const CARD_W = 28
+const CARD_H = 9
+const BTN_D = 7
 
-// ─── Parts (real scale, cm) ─────────────────────────────────────────────────
-const TOP = {w: 40, t: 2}
-const LEG = {w: 4, h: 45}
-const SHELF = {w: 34, t: 1.5}
-const BOLT = {r: 0.5, h: 6}
-const LEG_INSET = 18          // leg centre from the build centre (top half-width minus 2)
-const SHELF_Y = TOP.t + 30    // shelf height above the (upside-down) top
-const SNAP_CM = 15            // max offset from the eye->part ray to the ghost to snap in
-const SNAP_DEPTH_CM = 45      // how far BEYOND the ghost (along the ray) still counts
-
+const SNAP_CM = 15               // max offset from the eye->part ray to the ghost to snap in
+const SNAP_DEPTH_CM = 45         // how far BEYOND the ghost (along the ray) still counts
 const GHOST_PERIOD = 1.2
 const HINT_SECONDS = 2.0
-const DONE_COOLDOWN_S = 0.4   // a second Done press inside this window is ignored
+const DONE_COOLDOWN_S = 0.4      // a second Done press inside this window is ignored
+const SCAN_S = 0.9
+const FLY_S = 0.65
+const FLY_STAGGER_S = 0.09
 
-const WOOD = new vec4(0.95, 0.80, 0.56, 1)
-const METAL = new vec4(0.85, 0.87, 0.92, 1)
+// ─── Palette (additive display: black is transparent; keep everything light) ─
+const OAK = new vec4(0.93, 0.78, 0.56, 1)
+const BIRCH = new vec4(0.97, 0.89, 0.75, 1)
+const MATTE_WHITE = new vec4(0.93, 0.93, 0.91, 1)
+const STEEL = new vec4(0.82, 0.84, 0.88, 1)
+const CARDBOARD = new vec4(0.80, 0.64, 0.44, 1)
+const TAPE = new vec4(0.70, 0.55, 0.37, 1)
+const LABEL_WHITE = new vec4(0.97, 0.97, 0.95, 1)
+const INK = new vec4(0.08, 0.08, 0.09, 1)
 const CYAN = new vec4(0.25, 0.9, 1.0, 1)
+const EDGE = new vec4(0.2, 0.72, 0.88, 1)
 const GHOST_FILL = new vec4(0.06, 0.24, 0.30, 1)
 const WHITE = new vec4(1, 1, 1, 1)
 const DIM_CYAN = new vec4(0.55, 0.95, 1, 1)
 const AMBER = new vec4(1, 0.72, 0.25, 1)
-// One light palette for the additive display: cyan accents, white/pale-cyan text, amber only for
-// mistakes. Fills stay dim (additive: they read as a faint tint, never as solid dark blocks).
-const EDGE = new vec4(0.2, 0.72, 0.88, 1)
-const MAT_FILL = new vec4(0.04, 0.10, 0.12, 1)
 const PLATE = new vec4(0.10, 0.16, 0.19, 1)
 const PLATE_WARN = new vec4(0.22, 0.13, 0.04, 1)
 const GHOST_FADE_S = 0.35
@@ -95,62 +87,207 @@ const POP_S = 0.28
 const POP_AMOUNT = 0.07
 const LIGHT_DIR = new vec3(0.35, 1, 0.55).normalize()
 
-type PartType = "top" | "leg" | "shelf" | "bolts"
-
-interface StepDef {
-  type: PartType
-  text: string
-  pos: vec3      // build-local target position
-  rot: quat      // build-local target rotation
-}
-
-interface Part {
-  name: string
-  type: PartType
-  so: SceneObject
-  visuals: RenderMeshVisual[]
-  slotPos: vec3
-  slotRot: quat
-  interactable: Interactable
-  collider: ColliderComponent
-  manip: InteractableManipulation
-  placed: boolean
-  held: boolean
-}
-
-interface Tween {
-  so: SceneObject
-  fromP: vec3
-  toP: vec3
-  fromR: quat
-  toR: quat
-  t: number
-  dur: number
-  done?: () => void
-}
-
 const Q0 = quat.quatIdentity()
 const deg = (d: number) => d * Math.PI / 180
+const RX = (d: number) => quat.angleAxis(deg(d), new vec3(1, 0, 0))
+const RY = (d: number) => quat.angleAxis(deg(d), new vec3(0, 1, 0))
+const RZ = (d: number) => quat.angleAxis(deg(d), new vec3(0, 0, 1))
 
-const STEPS: StepDef[] = [
-  {type: "top", text: "Lay the tabletop face down", pos: new vec3(0, TOP.t / 2, 0), rot: Q0},
-  {type: "leg", text: "Screw first leg into corner", pos: new vec3(-LEG_INSET, TOP.t + LEG.h / 2, -LEG_INSET), rot: Q0},
-  {type: "leg", text: "Second leg, next corner", pos: new vec3(LEG_INSET, TOP.t + LEG.h / 2, -LEG_INSET), rot: Q0},
-  {type: "leg", text: "Third leg, opposite corner", pos: new vec3(-LEG_INSET, TOP.t + LEG.h / 2, LEG_INSET), rot: Q0},
-  {type: "leg", text: "Last leg in the final corner", pos: new vec3(LEG_INSET, TOP.t + LEG.h / 2, LEG_INSET), rot: Q0},
-  {type: "shelf", text: "Slide shelf onto the leg brackets", pos: new vec3(0, SHELF_Y, 0), rot: Q0},
-  {type: "bolts", text: "Fix shelf with four bolts", pos: new vec3(0, SHELF_Y + 1, 0), rot: Q0},
-]
+// ─── Product data ───────────────────────────────────────────────────────────
 
-// Bolt positions inside the bolt pack, in the build (vertical through the shelf
-// corners into the legs) and in the tray (lying side by side).
-const BOLT_BUILD = [
-  new vec3(-16.5, 0, -16.5), new vec3(16.5, 0, -16.5), new vec3(-16.5, 0, 16.5), new vec3(16.5, 0, 16.5),
-]
-const BOLT_TRAY = [new vec3(-4.5, 0, 0), new vec3(-1.5, 0, 0), new vec3(1.5, 0, 0), new vec3(4.5, 0, 0)]
-const BOLT_TRAY_ROT = quat.fromEulerAngles(deg(90), 0, 0)
+type Shape = "box" | "cyl" | "frame" | "pegs"
+
+interface Pegs {
+  r: number
+  len: number
+  head: boolean
+  build: vec3[]          // peg centres in the assembled pose (pack-local)
+  buildRot: quat
+  layout: vec3[]         // peg centres lying in the layout (pack-local)
+  layoutRot: quat
+}
+
+interface KindDef {
+  letter: string
+  qty: number            // items behind the tag ("B ×4"); a hardware pack counts its pieces
+  shape: Shape
+  dims: vec3             // box: size; cyl: (2r, h, 2r); frame: (outer, bar, outer)
+  color: vec4
+  pegs?: Pegs
+}
+
+interface SlotDef {
+  name: string           // part name (tests address parts by it)
+  letter: string
+  pos: vec3              // area frame, lying on the floor
+  rot: quat
+}
+
+interface StepDef {
+  letter: string
+  text: string           // <= 8 words
+  pos: vec3              // build-local target
+  rot: quat
+}
+
+export interface ProductDef {
+  id: string
+  title: string          // "Side table"
+  short: string          // "Table" (completion: "Table assembled")
+  boxName: string        // printed on the box label
+  kinds: KindDef[]
+  slots: SlotDef[]
+  tags: {letter: string, pos: vec3}[]
+  steps: StepDef[]
+  buildPos: vec3         // area frame
+  footprint: vec2
+  flipHeight: number     // > 0: built upside down, flipped upright when complete
+}
+
+// Side table: 40 x 40 top, four 45 cm legs, a shelf, four bolts. Built upside down.
+const T_TOP = new vec3(40, 2, 40)
+const T_LEG = new vec3(4, 45, 4)
+const T_SHELF = new vec3(34, 1.5, 34)
+const T_INSET = 18
+const T_SHELF_Y = 2 + 30
+const TABLE: ProductDef = {
+  id: "table", title: "Side table", short: "Table", boxName: "SIDE TABLE",
+  kinds: [
+    {letter: "A", qty: 1, shape: "box", dims: T_TOP, color: OAK},
+    {letter: "B", qty: 4, shape: "box", dims: T_LEG, color: OAK},
+    {letter: "C", qty: 1, shape: "box", dims: T_SHELF, color: OAK},
+    {letter: "D", qty: 4, shape: "pegs", dims: new vec3(34, 7, 34), color: STEEL, pegs: {
+      r: 0.5, len: 6, head: true,
+      build: [new vec3(-16.5, 0, -16.5), new vec3(16.5, 0, -16.5), new vec3(-16.5, 0, 16.5), new vec3(16.5, 0, 16.5)],
+      buildRot: Q0,
+      layout: [new vec3(-4.5, 0, 0), new vec3(-1.5, 0, 0), new vec3(1.5, 0, 0), new vec3(4.5, 0, 0)],
+      layoutRot: RX(90)}},
+  ],
+  slots: [
+    {name: "top", letter: "A", pos: new vec3(-20, 1, -20), rot: Q0},
+    {name: "leg1", letter: "B", pos: new vec3(-19.5, 2, 8), rot: RZ(90)},
+    {name: "leg2", letter: "B", pos: new vec3(-19.5, 2, 15), rot: RZ(90)},
+    {name: "leg3", letter: "B", pos: new vec3(-19.5, 2, 22), rot: RZ(90)},
+    {name: "leg4", letter: "B", pos: new vec3(-19.5, 2, 29), rot: RZ(90)},
+    {name: "shelf", letter: "C", pos: new vec3(25, 0.75, 25), rot: Q0},
+    {name: "bolts", letter: "D", pos: new vec3(-22, 0.9, 38), rot: Q0},
+  ],
+  tags: [
+    {letter: "A", pos: new vec3(-35, 3, -5)},
+    {letter: "B", pos: new vec3(-36, 6, 18.5)},
+    {letter: "C", pos: new vec3(12, 3, 38)},
+    {letter: "D", pos: new vec3(-34, 2, 38)},
+  ],
+  steps: [
+    {letter: "A", text: "Lay tabletop A face down", pos: new vec3(0, 1, 0), rot: Q0},
+    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-T_INSET, 2 + 22.5, -T_INSET), rot: Q0},
+    {letter: "B", text: "Add second leg B", pos: new vec3(T_INSET, 2 + 22.5, -T_INSET), rot: Q0},
+    {letter: "B", text: "Add third leg B", pos: new vec3(-T_INSET, 2 + 22.5, T_INSET), rot: Q0},
+    {letter: "B", text: "Add last leg B", pos: new vec3(T_INSET, 2 + 22.5, T_INSET), rot: Q0},
+    {letter: "C", text: "Slide shelf C onto the legs", pos: new vec3(0, T_SHELF_Y, 0), rot: Q0},
+    {letter: "D", text: "Fix shelf C with bolts D", pos: new vec3(0, T_SHELF_Y + 1, 0), rot: Q0},
+  ],
+  buildPos: new vec3(28, 0, -20),
+  footprint: new vec2(40, 40),
+  flipHeight: 47,
+}
+
+// Stool: round seat (32 cm), four 42 cm legs, a square footrest. Built upside down.
+const S_SEAT_R = 16
+const S_SEAT_T = 3
+const S_LEG = new vec3(3.5, 42, 3.5)
+const S_INSET = 10
+const STOOL: ProductDef = {
+  id: "stool", title: "Stool", short: "Stool", boxName: "STOOL",
+  kinds: [
+    {letter: "A", qty: 1, shape: "cyl", dims: new vec3(S_SEAT_R * 2, S_SEAT_T, S_SEAT_R * 2), color: BIRCH},
+    {letter: "B", qty: 4, shape: "box", dims: S_LEG, color: BIRCH},
+    {letter: "C", qty: 1, shape: "frame", dims: new vec3(22, 2, 22), color: MATTE_WHITE},
+  ],
+  slots: [
+    {name: "seat", letter: "A", pos: new vec3(-20, 1.5, -20), rot: Q0},
+    {name: "leg1", letter: "B", pos: new vec3(-19, 1.75, 8), rot: RZ(90)},
+    {name: "leg2", letter: "B", pos: new vec3(-19, 1.75, 14.5), rot: RZ(90)},
+    {name: "leg3", letter: "B", pos: new vec3(-19, 1.75, 21), rot: RZ(90)},
+    {name: "leg4", letter: "B", pos: new vec3(-19, 1.75, 27.5), rot: RZ(90)},
+    {name: "footrest", letter: "C", pos: new vec3(23, 1, 21), rot: Q0},
+  ],
+  tags: [
+    {letter: "A", pos: new vec3(-33, 4, -7)},
+    {letter: "B", pos: new vec3(-35, 5, 17.8)},
+    {letter: "C", pos: new vec3(11, 3, 33)},
+  ],
+  steps: [
+    {letter: "A", text: "Lay seat A upside down", pos: new vec3(0, S_SEAT_T / 2, 0), rot: Q0},
+    {letter: "B", text: "Screw leg B into a corner", pos: new vec3(-S_INSET, S_SEAT_T + 21, -S_INSET), rot: Q0},
+    {letter: "B", text: "Add second leg B", pos: new vec3(S_INSET, S_SEAT_T + 21, -S_INSET), rot: Q0},
+    {letter: "B", text: "Add third leg B", pos: new vec3(-S_INSET, S_SEAT_T + 21, S_INSET), rot: Q0},
+    {letter: "B", text: "Add last leg B", pos: new vec3(S_INSET, S_SEAT_T + 21, S_INSET), rot: Q0},
+    {letter: "C", text: "Slide footrest C over the legs", pos: new vec3(0, S_SEAT_T + 42 - 14, 0), rot: Q0},
+  ],
+  buildPos: new vec3(24, 0, -20),
+  footprint: new vec2(32, 32),
+  flipHeight: S_SEAT_T + 42,
+}
+
+// Small bookshelf: 44 W x 60 H x 22 D; two matte white side panels, three birch shelves, dowels.
+const B_H = 60
+const B_W = 44
+const B_D = 22
+const B_T = 1.8
+const B_SIDE = new vec3(B_T, B_H, B_D)
+const B_SHELF = new vec3(B_W - 2 * B_T, B_T, B_D)
+const B_SHELF_Y = [5, 30, B_H - B_T / 2]
+const B_SIDE_X = B_W / 2 - B_T / 2
+const PANEL_FLAT = RY(90).multiply(RZ(90))
+const BOOKSHELF: ProductDef = {
+  id: "shelf", title: "Bookshelf", short: "Bookshelf", boxName: "BOOKSHELF",
+  kinds: [
+    {letter: "A", qty: 2, shape: "box", dims: B_SIDE, color: MATTE_WHITE},
+    {letter: "B", qty: 3, shape: "box", dims: B_SHELF, color: BIRCH},
+    {letter: "C", qty: 6, shape: "pegs", dims: new vec3(3, 56, 16), color: BIRCH, pegs: {
+      r: 0.4, len: 3, head: false,
+      build: B_SHELF_Y.flatMap((y) => [new vec3(0, y - 30, -7), new vec3(0, y - 30, 7)]),
+      buildRot: RZ(90),
+      layout: [-5, -3, -1, 1, 3, 5].map((x) => new vec3(x, 0, 0)),
+      layoutRot: RX(90)}},
+  ],
+  slots: [
+    {name: "side1", letter: "A", pos: new vec3(-35, 0.9, -12), rot: PANEL_FLAT},
+    {name: "side2", letter: "A", pos: new vec3(-19, 2.7, -12), rot: PANEL_FLAT},
+    // Shingled pile: the lowest shelf nearest the user, so no shelf hides another one's centre.
+    {name: "shelf1", letter: "B", pos: new vec3(24, 0.9, 22), rot: Q0},
+    {name: "shelf2", letter: "B", pos: new vec3(24, 2.7, 8), rot: Q0},
+    {name: "shelf3", letter: "B", pos: new vec3(24, 4.5, -6), rot: Q0},
+    {name: "dowels", letter: "C", pos: new vec3(-38, 0.4, 27), rot: Q0},
+  ],
+  tags: [
+    {letter: "A", pos: new vec3(-27, 6, 22)},
+    {letter: "B", pos: new vec3(7, 8, 31)},
+    {letter: "C", pos: new vec3(-38, 2, 33)},
+  ],
+  steps: [
+    {letter: "A", text: "Stand side panel A on the left", pos: new vec3(-B_SIDE_X, B_H / 2, 0), rot: Q0},
+    {letter: "C", text: "Push dowels C into panel A", pos: new vec3(-B_SIDE_X + 1.5, 30, 0), rot: Q0},
+    {letter: "B", text: "Slide bottom shelf B onto dowels", pos: new vec3(0, B_SHELF_Y[0], 0), rot: Q0},
+    {letter: "B", text: "Add middle shelf B", pos: new vec3(0, B_SHELF_Y[1], 0), rot: Q0},
+    {letter: "B", text: "Add top shelf B", pos: new vec3(0, B_SHELF_Y[2], 0), rot: Q0},
+    {letter: "A", text: "Close with second side panel A", pos: new vec3(B_SIDE_X, B_H / 2, 0), rot: Q0},
+  ],
+  buildPos: new vec3(22, 0, -33),
+  footprint: new vec2(B_W, B_D),
+  flipHeight: 0,
+}
+
+export const PRODUCTS: ProductDef[] = [TABLE, STOOL, BOOKSHELF]
+const partCount = (p: ProductDef) => p.kinds.reduce((n, k) => n + k.qty, 0)
 
 // ─── Procedural geometry ────────────────────────────────────────────────────
+
+const hash = (i: number, s: number) => {
+  const x = Math.sin(i * 12.9898 + s * 78.233) * 43758.5453
+  return x - Math.floor(x)
+}
 
 class Geo {
   data: number[] = []
@@ -159,8 +296,11 @@ class Geo {
 
   private shade(c: vec4, n: vec3, flat: boolean): vec4 {
     if (flat) return c
-    const k = 0.58 + 0.42 * Math.max(0, n.dot(LIGHT_DIR))
-    return new vec4(c.x * k, c.y * k, c.z * k, c.w)
+    // Invariant under the completion flip (RX 180: y,z -> -y,-z), so a piece built upside down
+    // is lit the same once it is turned onto its feet.
+    const m = new vec3(n.x, Math.abs(n.y), Math.abs(n.z))
+    const k = 0.62 + 0.38 * Math.max(0, m.dot(LIGHT_DIR))
+    return new vec4(Math.min(1, c.x * k), Math.min(1, c.y * k), Math.min(1, c.z * k), c.w)
   }
 
   quad(a: vec3, b: vec3, c: vec3, d: vec3, n: vec3, col: vec4, flat = false): void {
@@ -183,20 +323,58 @@ class Geo {
     this.quad(P(-x, -y, -z), P(x, -y, -z), P(x, -y, z), P(-x, -y, z), new vec3(0, -1, 0), col, flat)
   }
 
-  // Cylinder along Y centred at c.
-  cylinder(c: vec3, r: number, h: number, col: vec4, seg = 12): void {
+  // Wood board: faces split into strips along the longest axis with a subtle tint per strip
+  // (grain); end grain slightly darker.
+  wood(c: vec3, s: vec3, col: vec4, seed: number): void {
+    const axis = s.x >= s.y && s.x >= s.z ? 0 : s.y >= s.z ? 1 : 2
+    const h = [s.x / 2, s.y / 2, s.z / 2]
+    const unit = (i: number) => (i === 0 ? new vec3(1, 0, 0) : i === 1 ? new vec3(0, 1, 0) : new vec3(0, 0, 1))
+    for (let f = 0; f < 3; f++) {
+      for (const sign of [-1, 1]) {
+        const n = unit(f).uniformScale(sign)
+        const others = [0, 1, 2].filter((i) => i !== f)
+        // u along the grain when the face contains it; v splits into strips.
+        let ui = others[0], vi = others[1]
+        if (others[1] === axis) [ui, vi] = [others[1], others[0]]
+        const U = unit(ui).uniformScale(h[ui]), V = unit(vi).uniformScale(h[vi])
+        const base = c.add(n.uniformScale(h[f]))
+        const endGrain = f === axis
+        const strips = endGrain ? 1 : Math.max(2, Math.min(14, Math.round((2 * h[vi]) / 2.6)))
+        for (let k = 0; k < strips; k++) {
+          const v0 = -1 + (2 * k) / strips, v1 = -1 + (2 * (k + 1)) / strips
+          const r = hash(k + f * 31 + (sign > 0 ? 7 : 0), seed)
+          const band = 0.5 + 0.5 * Math.sin(k * 0.9 + seed)
+          const t = endGrain ? 0.9 : 0.955 + 0.03 * band + 0.03 * r
+          const tc = new vec4(Math.min(1, col.x * t), Math.min(1, col.y * t), Math.min(1, col.z * t * 0.99), col.w)
+          let a = base.add(U.uniformScale(-1)).add(V.uniformScale(v0))
+          let b = base.add(U).add(V.uniformScale(v0))
+          let cc = base.add(U).add(V.uniformScale(v1))
+          let d = base.add(U.uniformScale(-1)).add(V.uniformScale(v1))
+          // Keep the winding facing outward.
+          if (U.cross(V).dot(n) < 0) [a, b, cc, d] = [b, a, d, cc]
+          this.quad(a, b, cc, d, n, tc)
+        }
+      }
+    }
+  }
+
+  // Cylinder along Y centred at c, with both caps.
+  cylinder(c: vec3, r: number, h: number, col: vec4, seg = 16, seed = -1): void {
+    const lo = c.add(new vec3(0, -h / 2, 0)), hi = c.add(new vec3(0, h / 2, 0))
     for (let i = 0; i < seg; i++) {
       const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2
       const p0 = new vec3(Math.cos(a0) * r, 0, Math.sin(a0) * r)
       const p1 = new vec3(Math.cos(a1) * r, 0, Math.sin(a1) * r)
       const n = new vec3(Math.cos((a0 + a1) / 2), 0, Math.sin((a0 + a1) / 2))
-      const lo = c.add(new vec3(0, -h / 2, 0)), hi = c.add(new vec3(0, h / 2, 0))
-      this.quad(lo.add(p1), lo.add(p0), hi.add(p0), hi.add(p1), n, col)
-      this.quad(hi, hi.add(p0), hi.add(p1), hi, new vec3(0, 1, 0), col)
+      const t = seed < 0 ? 1 : 0.96 + 0.04 * hash(i, seed)
+      const tc = new vec4(col.x * t, col.y * t, col.z * t, col.w)
+      this.quad(lo.add(p1), lo.add(p0), hi.add(p0), hi.add(p1), n, tc)
+      this.quad(hi, hi.add(p0), hi.add(p1), hi, new vec3(0, 1, 0), tc)
+      this.quad(lo, lo.add(p1), lo.add(p0), lo, new vec3(0, -1, 0), tc)
     }
   }
 
-  // Tube through a polyline (for the arrow), plus a cone head at the end.
+  // Tube through a polyline (for the arrow).
   tube(pts: vec3[], r: number, col: vec4, seg = 8): void {
     const ring = (p: vec3, dir: vec3): vec3[] => {
       const up = Math.abs(dir.y) > 0.9 ? new vec3(1, 0, 0) : new vec3(0, 1, 0)
@@ -235,7 +413,7 @@ class Geo {
     }
   }
 
-  // Flat ring in XZ (for the placement reticle).
+  // Flat ring in XZ.
   ring(c: vec3, r0: number, r1: number, col: vec4, seg = 40): void {
     for (let i = 0; i < seg; i++) {
       const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2
@@ -244,12 +422,26 @@ class Geo {
     }
   }
 
-  // Rectangle outline in XZ.
-  outline(c: vec3, w: number, d: number, line: number, col: vec4): void {
-    this.box(c.add(new vec3(0, 0, d / 2)), w, 0.2, line, col, true)
-    this.box(c.add(new vec3(0, 0, -d / 2)), w, 0.2, line, col, true)
-    this.box(c.add(new vec3(w / 2, 0, 0)), line, 0.2, d, col, true)
-    this.box(c.add(new vec3(-w / 2, 0, 0)), line, 0.2, d, col, true)
+  // Corner brackets of a w x d rectangle in XZ (the work area outline).
+  corners(c: vec3, w: number, d: number, arm: number, line: number, col: vec4): void {
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const x = c.x + sx * w / 2, z = c.z + sz * d / 2
+        this.box(new vec3(x - sx * arm / 2, c.y, z), arm, 0.15, line, col, true)
+        this.box(new vec3(x, c.y, z - sz * arm / 2), line, 0.15, arm, col, true)
+      }
+    }
+  }
+
+  // Append another geometry rotated and translated.
+  append(o: Geo, r: quat, t: vec3): void {
+    for (let i = 0; i < o.data.length; i += 10) {
+      const p = r.multiplyVec3(new vec3(o.data[i], o.data[i + 1], o.data[i + 2])).add(t)
+      const n = r.multiplyVec3(new vec3(o.data[i + 3], o.data[i + 4], o.data[i + 5]))
+      this.data.push(p.x, p.y, p.z, n.x, n.y, n.z, o.data[i + 6], o.data[i + 7], o.data[i + 8], o.data[i + 9])
+    }
+    for (const k of o.idx) this.idx.push(k + this.count)
+    this.count += o.count
   }
 
   mesh(): RenderMesh {
@@ -267,43 +459,79 @@ class Geo {
   }
 }
 
-function partGeo(type: PartType, col: vec4, boltLayout: vec3[] = BOLT_BUILD, boltRot: quat = Q0): Geo {
+// Textured quad in XY facing +Z (for the logo).
+function texQuad(w: number, h: number): RenderMesh {
+  const b = new MeshBuilder([
+    {name: "position", components: 3},
+    {name: "normal", components: 3, normalized: true},
+    {name: "texture0", components: 2},
+    {name: "color", components: 4},
+  ])
+  b.topology = MeshTopology.Triangles
+  b.indexType = MeshIndexType.UInt16
+  const x = w / 2, y = h / 2
+  b.appendVerticesInterleaved([
+    -x, -y, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1,
+    x, -y, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1,
+    x, y, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1,
+    -x, y, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1,
+  ])
+  b.appendIndices([0, 1, 2, 0, 2, 3])
+  b.updateMesh()
+  return b.getMesh()
+}
+
+function pegsGeo(p: Pegs, col: vec4, layout: boolean): Geo {
   const g = new Geo()
-  if (type === "top") g.box(vec3.zero(), TOP.w, TOP.t, TOP.w, col)
-  else if (type === "leg") g.box(vec3.zero(), LEG.w, LEG.h, LEG.w, col)
-  else if (type === "shelf") g.box(vec3.zero(), SHELF.w, SHELF.t, SHELF.w, col)
-  else {
-    // Bolts are drawn by the caller per child (layout differs tray vs build).
-    for (const p of boltLayout) {
-      const sub = new Geo()
-      sub.cylinder(vec3.zero(), BOLT.r, BOLT.h, col)
-      sub.cylinder(new vec3(0, BOLT.h / 2, 0), BOLT.r * 1.8, 0.5, col) // head
-      // rotate + translate the sub geometry into g
-      for (let i = 0; i < sub.data.length; i += 10) {
-        const pp = boltRot.multiplyVec3(new vec3(sub.data[i], sub.data[i + 1], sub.data[i + 2])).add(p)
-        const nn = boltRot.multiplyVec3(new vec3(sub.data[i + 3], sub.data[i + 4], sub.data[i + 5]))
-        g.data.push(pp.x, pp.y, pp.z, nn.x, nn.y, nn.z,
-          sub.data[i + 6], sub.data[i + 7], sub.data[i + 8], sub.data[i + 9])
-      }
-      for (const k of sub.idx) g.idx.push(k + g.count)
-      g.count += sub.count
-    }
-  }
+  const one = new Geo()
+  one.cylinder(vec3.zero(), p.r, p.len, col, 10)
+  if (p.head) one.cylinder(new vec3(0, p.len / 2, 0), p.r * 1.8, 0.5, col, 10)
+  const pts = layout ? p.layout : p.build
+  const rot = layout ? p.layoutRot : p.buildRot
+  for (const c of pts) g.append(one, rot, c)
   return g
 }
 
-// Ghost: dim translucent fill (additive) plus bright edges so it reads as a glowing outline.
-function ghostGeo(type: PartType): Geo {
-  const g = partGeo(type, type === "bolts" ? CYAN : GHOST_FILL)
-  const dims: Record<string, vec3> = {
-    top: new vec3(TOP.w, TOP.t, TOP.w), leg: new vec3(LEG.w, LEG.h, LEG.w), shelf: new vec3(SHELF.w, SHELF.t, SHELF.w),
-  }
-  const d = dims[type]
-  if (d) {
+function frameBars(s: number, bar: number): {c: vec3, size: vec3}[] {
+  const h = s / 2 - bar / 2
+  return [
+    {c: new vec3(0, 0, -h), size: new vec3(s, bar, bar)}, {c: new vec3(0, 0, h), size: new vec3(s, bar, bar)},
+    {c: new vec3(-h, 0, 0), size: new vec3(bar, bar, s - 2 * bar)}, {c: new vec3(h, 0, 0), size: new vec3(bar, bar, s - 2 * bar)},
+  ]
+}
+
+function partGeo(k: KindDef, layout: boolean, seed: number): Geo {
+  const g = new Geo()
+  if (k.shape === "box") g.wood(vec3.zero(), k.dims, k.color, seed)
+  else if (k.shape === "cyl") g.cylinder(vec3.zero(), k.dims.x / 2, k.dims.y, k.color, 28, seed)
+  else if (k.shape === "frame") for (const b of frameBars(k.dims.x, k.dims.y)) g.wood(b.c, b.size, k.color, seed + b.c.x)
+  else if (k.pegs) return pegsGeo(k.pegs, k.color, layout)
+  return g
+}
+
+// Ghost: dim translucent fill (additive) plus bright edges, so it reads as a glowing outline.
+function ghostGeo(k: KindDef): Geo {
+  const g = new Geo()
+  const edges = (c: vec3, d: vec3) => {
     const e = 0.35, x = d.x / 2, y = d.y / 2, z = d.z / 2
-    for (const sy of [-1, 1]) for (const sz of [-1, 1]) g.box(new vec3(0, sy * y, sz * z), d.x + e, e, e, CYAN, true)
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) g.box(new vec3(sx * x, 0, sz * z), e, d.y + e, e, CYAN, true)
-    for (const sx of [-1, 1]) for (const sy of [-1, 1]) g.box(new vec3(sx * x, sy * y, 0), e, e, d.z + e, CYAN, true)
+    for (const sy of [-1, 1]) for (const sz of [-1, 1]) g.box(c.add(new vec3(0, sy * y, sz * z)), d.x + e, e, e, CYAN, true)
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) g.box(c.add(new vec3(sx * x, 0, sz * z)), e, d.y + e, e, CYAN, true)
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) g.box(c.add(new vec3(sx * x, sy * y, 0)), e, e, d.z + e, CYAN, true)
+  }
+  if (k.shape === "box") {
+    g.box(vec3.zero(), k.dims.x, k.dims.y, k.dims.z, GHOST_FILL, true)
+    edges(vec3.zero(), k.dims)
+  } else if (k.shape === "cyl") {
+    g.cylinder(vec3.zero(), k.dims.x / 2, k.dims.y, GHOST_FILL, 28)
+    g.ring(new vec3(0, k.dims.y / 2, 0), k.dims.x / 2 - 0.35, k.dims.x / 2 + 0.05, CYAN)
+    g.ring(new vec3(0, -k.dims.y / 2, 0), k.dims.x / 2 - 0.35, k.dims.x / 2 + 0.05, CYAN)
+  } else if (k.shape === "frame") {
+    for (const b of frameBars(k.dims.x, k.dims.y)) {
+      g.box(b.c, b.size.x, b.size.y, b.size.z, GHOST_FILL, true)
+      edges(b.c, b.size)
+    }
+  } else if (k.pegs) {
+    return pegsGeo(k.pegs, CYAN, false)
   }
   return g
 }
@@ -347,38 +575,114 @@ function txt(host: SceneObject, s: string, size: number, w: number, h: number,
   return t
 }
 
+function plate(so: SceneObject, w: number, h: number, color: vec4, radius = 1.2): RoundedRectangle {
+  so.createComponent("Component.Canvas")
+  const p = so.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
+  p.size = new vec2(w, h)
+  p.cornerRadius = radius
+  p.backgroundColor = color
+  return p
+}
+
+/** Rotation that turns an object's +Z (the readable side of text) toward dir. */
+function facing(dir: vec3): quat {
+  const hl = Math.sqrt(dir.x * dir.x + dir.z * dir.z)
+  const yaw = Math.atan2(dir.x, dir.z)
+  const elev = Math.atan2(dir.y, hl)
+  return RY(yaw * 180 / Math.PI).multiply(RX(-elev * 180 / Math.PI))
+}
+
 const fmtTime = (sec: number): string => {
   const s = Math.max(0, Math.round(sec))
   const m = Math.floor(s / 60)
   return `${m < 10 ? "0" : ""}${m}:${s % 60 < 10 ? "0" : ""}${s % 60}`
 }
 
-const NAME_OF: Record<PartType, string> = {top: "the tabletop", leg: "a leg", shelf: "the shelf", bolts: "the bolts"}
+// ─── Runtime records ────────────────────────────────────────────────────────
+
+interface Part {
+  name: string
+  letter: string
+  kind: KindDef
+  so: SceneObject
+  visual: RenderMeshVisual
+  slotPos: vec3
+  slotRot: quat
+  interactable: Interactable
+  collider: ColliderComponent
+  manip: InteractableManipulation
+  placed: boolean
+  held: boolean
+}
+
+interface Tag {
+  letter: string
+  so: SceneObject
+  text: Text
+  kind: KindDef
+}
+
+interface Tween {
+  so: SceneObject
+  fromP: vec3
+  toP: vec3
+  fromR: quat
+  toR: quat
+  fromS: number
+  toS: number
+  t: number
+  dur: number
+  delay: number
+  arc: number
+  done?: () => void
+}
+
+export type Phase = "splash" | "chooser" | "scanning" | "inventory" | "build" | "complete"
 
 /** Snapshot of the flow, for LEAF tests and debugging. */
 export interface FlatpackState {
-  placed: boolean
-  step: number          // 0-based current step; == STEPS.length when complete
+  phase: Phase
+  product: string
+  productTitle: string
+  placed: boolean              // the work area is laid out (inventory onward)
+  step: number                 // 0-based current step; == totalSteps when complete
   totalSteps: number
   complete: boolean
   counterText: string
   instructionText: string
   instructionWords: number
   ghostVisible: boolean
-  ghostType: string
+  ghostType: string            // letter of the current step's part
   ghostPulseScale: number
   arrowVisible: boolean
-  trayVisible: boolean
-  reticleVisible: boolean
+  trayVisible: boolean         // the floor layout of parts
+  reticleVisible: boolean      // kept for older tests: the splash box is the placement cue now
+  boxVisible: boolean
+  boxLabelText: string
+  splashVisible: boolean
+  chooserVisible: boolean
+  inventoryCardVisible: boolean
+  scanCount: number
   mistakeVisible: boolean
   mistakeText: string
   flashingPart: string
+  flashingTag: string
+  pulsingTag: string
   clickCount: number
   lastClickStep: number
   completionVisible: boolean
-  completionText: string
-  totalTimeText: string
+  completionText: string       // "Table assembled"
+  completionCardText: string   // "Table assembled · 00:42"
+  totalTimeText: string        // "00:42"
   placedParts: string[]
+}
+
+export interface InventoryEntry {
+  letter: string
+  qty: number
+  tagText: string
+  tagVisible: boolean
+  parts: string[]
 }
 
 @component
@@ -387,74 +691,120 @@ export class FlatpackController extends BaseScriptComponent {
 
   private cam!: SceneObject
   private root!: SceneObject
-  private reticle!: SceneObject
-  private reticlePrompt!: Text
-  private matRoot!: SceneObject
+  private areaRoot!: SceneObject       // floor frame of the work area
+  private outline!: SceneObject
+  private outlineMat!: Material
+  private layoutRoot!: SceneObject     // parts lying on the floor
   private buildRoot!: SceneObject
-  private tray!: SceneObject
   private ghostRoot!: SceneObject
   private ghosts: SceneObject[] = []
+  private ghostMats: Material[] = []
+  private ghostAlpha: number[] = []
   private arrow!: SceneObject
   private arrowVisual!: RenderMeshVisual
+  private arrowMat!: Material
+  private arrowAlpha = 0
+  private flashMat!: Material
+  private logoMat!: Material
+
+  // Box + splash + chooser (world-anchored above the box)
+  private box!: SceneObject
+  private boxLabel!: SceneObject
+  private boxLabelName!: Text
+  private boxLabelSub!: Text
+  private scanBar!: SceneObject
+  private scanHintText!: Text
+  private scanHint!: SceneObject
+  private bracketMat!: Material
+  private splash!: SceneObject
+  private chooser!: SceneObject
+
+  // Follow card
+  private hud!: SceneObject
+  private hudInit = false
+  private hudYaw = 0
+  private hudYawGoal = 0
+  private hudPitch = 0
   private card!: SceneObject
   private counterText!: Text
   private instructionText!: Text
   private doneBtn!: SceneObject
   private hint!: SceneObject
   private hintText!: Text
+  private invCard!: SceneObject
   private completeCard!: SceneObject
-  private completeTime!: Text
+  private completeText!: Text
+
   private clickEmitter!: SceneObject
   private clickAudio!: AudioComponent
   private errorAudio!: AudioComponent
+  private chimeAudio!: AudioComponent
 
-  private ghostMat!: Material          // flash material for the correct tray part
-  private ghostMats: Material[] = []    // one per ghost so one can fade out while the next fades in
-  private ghostAlpha: number[] = []
-  private arrowAlpha = 0
-  private pops: {so: SceneObject, t: number}[] = []
-  private arrowMat!: Material
-  private matSurfaceMat!: Material
-
+  private product: ProductDef = TABLE
   private parts: Part[] = []
+  private tags: Tag[] = []
   private tweens: Tween[] = []
+  private pops: {so: SceneObject, t: number}[] = []
 
-  private placed = false
+  private phase: Phase = "splash"
+  private floorY = -FLOOR_FALLBACK
+  private floorFound = false
+  private hitSession: HitTestSession | null = null
+  private probeTimer = 0
+  private areaSet = false
+  private scanT = -1
+  private scanCount = 0
   private step = 0
   private clock = 0
   private startTime = 0
   private endTime = 0
-  private ghostShownAt = 0
   private hintUntil = -1
   private flashPart: Part | null = null
-  private wrongHeld: Part | null = null   // the hint stays up while a wrong part is held
+  private flashTag: Tag | null = null
+  private wrongHeld: Part | null = null
   private clickCount = 0
   private lastClickStep = -1
   private lastDoneAt = -1e9
   private committing = false
-  private donePressStart = 0      // clock when the current Done press began
-  private donePressPoke = false   // that press came from fingertip contact (Poke)
-  private lastPinchAt = -1e9      // clock of the latest hand pinch-down   // a part is flying in; its step has not advanced yet
+  private lastPinchAt = -1e9     // clock of the latest hand pinch-down
   private ghostScale = 1
+  private completionTime = ""
 
   onAwake(): void {
     FlatpackController.instance = this
     ThemeService.getInstance().setTheme(System3)
-
     this.root = this.getSceneObject()
     this.cam = this.findCamera()
 
-    this.ghostMat = GLOW_MAT.clone()
-    this.ghostMat.mainPass.blendMode = BlendMode.Add
-    this.arrowMat = GLOW_MAT.clone()
-    this.arrowMat.mainPass.blendMode = BlendMode.Add
-    this.matSurfaceMat = GLOW_MAT.clone()
-    this.matSurfaceMat.mainPass.blendMode = BlendMode.Add
+    const add = (m: Material) => {
+      const c = m.clone()
+      c.mainPass.blendMode = BlendMode.Add
+      return c
+    }
+    this.flashMat = add(GLOW_MAT)
+    this.arrowMat = add(GLOW_MAT)
+    this.outlineMat = add(GLOW_MAT)
+    this.bracketMat = add(GLOW_MAT)
+    this.logoMat = LOGO_MAT
 
-    this.buildReticle()
+    this.areaRoot = obj(this.root, "FP_WorkArea")
+    this.buildBox()
+    this.buildSplash()
+    this.buildChooser()
     this.buildWorkArea()
+    this.buildHud()
+    this.placeArea()
+    this.showSplash()
 
-    this.createEvent("OnStartEvent").bind(() => this.bindInteractions())
+    try {
+      const wq = require("LensStudio:WorldQueryModule") as WorldQueryModule
+      this.hitSession = wq.createHitTestSession()
+      this.hitSession.start()
+    } catch (e) {
+      this.hitSession = null   // no World Query (e.g. editor without Specs): fallback floor
+    }
+
+    this.createEvent("OnStartEvent").bind(() => this.bindInput())
     this.createEvent("UpdateEvent").bind(() => this.update(getDeltaTime()))
   }
 
@@ -469,236 +819,494 @@ export class FlatpackController extends BaseScriptComponent {
     return this.root
   }
 
-  private buildReticle(): void {
-    this.reticle = obj(this.root, "FP_Reticle", new vec3(0, -SURFACE_DROP_CM, -PLACE_DEFAULT_DIST))
-    const g = new Geo()
-    g.ring(vec3.zero(), 5, 7, CYAN)
-    g.ring(vec3.zero(), 0, 1.2, CYAN)
-    g.outline(vec3.zero(), MAT_W, MAT_D, 0.8, EDGE)
-    visual(this.reticle, g.mesh(), this.matSurfaceMat)
-    // The whole mat footprint is the pinch target: big and easy to hit.
-    boxCollider(this.reticle, new vec3(MAT_W, 4, MAT_D))
-    this.reticle.createComponent(Interactable.getTypeName())
+  private logo(parent: SceneObject, name: string, pos: vec3, width: number, rot?: quat): SceneObject {
+    const so = obj(parent, name, pos, rot)
+    visual(so, texQuad(width, width / LOGO_ASPECT), this.logoMat)
+    return so
+  }
 
-    const prompt = obj(this.reticle, "FP_ReticlePrompt", new vec3(0, 24, 0))
-    this.reticlePrompt = txt(prompt, "Pinch here to place your work mat", 130, 80, 8, WHITE, 600)
+  private buildBox(): void {
+    this.box = obj(this.areaRoot, "FP_Box", BOX_POS)
+    const g = new Geo()
+    g.box(new vec3(0, BOX_H / 2, 0), BOX_W, BOX_H, BOX_D, CARDBOARD)
+    g.box(new vec3(0, BOX_H + 0.05, 0), 7, 0.1, BOX_D + 0.2, TAPE)                 // tape over the flaps
+    g.box(new vec3(0, BOX_H / 2, BOX_D / 2 + 0.05), 7, BOX_H, 0.1, TAPE)
+    visual(this.box, g.mesh(), PART_MAT)
+    const top = BOX_H + 0.12
+    const flat = RX(-90)
+    this.logo(this.box, "FP_BoxLogo", new vec3(-14, top, -11), 24, flat)
+
+    // Label (front-right of the lid): white sticker, QR-style code, product name.
+    this.boxLabel = obj(this.box, "FP_BoxLabel", new vec3(13, top, 9))
+    const lg = new Geo()
+    lg.box(vec3.zero(), 24, 0.1, 15, LABEL_WHITE, true)
+    const q = 0.95, ox = -6.5, oz = 0
+    const finder = (cx: number, cz: number) => {
+      lg.box(new vec3(cx, 0.08, cz), 2.85, 0.02, 2.85, INK, true)
+      lg.box(new vec3(cx, 0.1, cz), 1.9, 0.02, 1.9, LABEL_WHITE, true)
+      lg.box(new vec3(cx, 0.12, cz), 0.95, 0.02, 0.95, INK, true)
+    }
+    for (let i = 0; i < 10; i++) {
+      for (let j = 0; j < 10; j++) {
+        const inFinder = (i < 3 && j < 3) || (i > 6 && j < 3) || (i < 3 && j > 6)
+        if (inFinder || hash(i * 10 + j, 3) < 0.5) continue
+        lg.box(new vec3(ox + (i - 4.5) * q, 0.08, oz + (j - 4.5) * q), q, 0.02, q, INK, true)
+      }
+    }
+    finder(ox - 3.5 * q, oz - 3.5 * q)
+    finder(ox + 3.5 * q, oz - 3.5 * q)
+    finder(ox - 3.5 * q, oz + 3.5 * q)
+    visual(this.boxLabel, lg.mesh(), PART_MAT)
+    const nameSo = obj(this.boxLabel, "FP_BoxLabelName", new vec3(4.5, 0.2, -1.5), flat)
+    this.boxLabelName = txt(nameSo, "SIDE TABLE", 64, 13, 3, INK, 800)
+    const subSo = obj(this.boxLabel, "FP_BoxLabelSub", new vec3(4.5, 0.2, 2.2), flat)
+    this.boxLabelSub = txt(subSo, "FLATPACK · 10 parts", 38, 13, 2, INK, 500)
+    // The label is the scan target: pinching it stands in for scanning the code.
+    boxCollider(this.boxLabel, new vec3(26, 5, 17))
+    this.boxLabel.createComponent(Interactable.getTypeName())
+
+    // Pulsing cyan viewfinder brackets around the label + an explicit stand-in hint.
+    const bg = new Geo()
+    bg.corners(new vec3(0, 0.3, 0), 27, 18, 4, 0.5, CYAN)
+    visual(obj(this.boxLabel, "FP_ScanBrackets"), bg.mesh(), this.bracketMat)
+    this.scanBar = obj(this.boxLabel, "FP_ScanSweep")
+    // A bright cyan scan line with a fading trail behind it (own material: always full glow).
+    const sb = new Geo()
+    sb.box(vec3.zero(), 25.5, 0.3, 0.6, CYAN, true)
+    for (let i = 1; i <= 5; i++) {
+      const f = 1 - i / 6
+      sb.box(new vec3(0, -0.02 * i, -0.6 * i), 25.5, 0.3, 0.6, new vec4(CYAN.x * f, CYAN.y * f, CYAN.z * f, 1), true)
+    }
+    const sweepMat = GLOW_MAT.clone()
+    sweepMat.mainPass.blendMode = BlendMode.Add
+    visual(this.scanBar, sb.mesh(), sweepMat)
+    this.scanBar.enabled = false
+    this.scanHint = obj(this.boxLabel, "FP_ScanHint", new vec3(0, 1, 19))
+    this.scanHintText = txt(this.scanHint, "Pinch the label to scan", 70, 30, 3, DIM_CYAN, 600)
+  }
+
+  private buildSplash(): void {
+    this.splash = obj(this.areaRoot, "FP_Splash", SPLASH_POS)
+    plate(this.splash, 40, 21, PLATE, 1.6)
+    txt(obj(this.splash, "FP_SplashTitle", new vec3(0, 5.6, 0.5)), "FLATPACK", 260, 38, 6, WHITE, 800)
+    txt(obj(this.splash, "FP_SplashBy", new vec3(-11.5, 0.6, 0.5)), "by", 80, 4, 2.4, DIM_CYAN, 500)
+    this.logo(this.splash, "FP_SplashLogo", new vec3(2.5, 0.6, 0.5), 21)
+    txt(obj(this.splash, "FP_SplashLine", new vec3(0, -4.4, 0.5)), "Point at the code on the box", 100, 38, 3.4,
+      WHITE, 600)
+    txt(obj(this.splash, "FP_SplashStandIn", new vec3(0, -7.6, 0.5)), "Preview: pinch the box label", 66, 38, 2.4,
+      DIM_CYAN, 500)
+    const btn = obj(this.splash, "FP_ChooseButton", new vec3(0, -14, 0.5))
+    this.pinchButton(btn, "Choose what to build", new vec3(24, 5, 1), "Secondary", () => this.showChooser(), "Capsule")
+  }
+
+  private buildChooser(): void {
+    this.chooser = obj(this.areaRoot, "FP_Chooser", SPLASH_POS)
+    plate(this.chooser, 52, 24, PLATE, 1.6)
+    txt(obj(this.chooser, "FP_ChooserTitle", new vec3(0, 8, 0.5)), "Choose what to build", 140, 50, 4.5, WHITE, 700)
+    PRODUCTS.forEach((p, i) => {
+      const so = obj(this.chooser, `FP_Choose_${p.id}`, new vec3((i - 1) * 16.5, -2.5, 0.5))
+      this.pinchButton(so, "", new vec3(15, 12, 1), "Primary", () => this.selectProduct(p.id))
+      txt(obj(so, "Title", new vec3(0, 1.6, 0.6)), p.title, 100, 14, 3.4, WHITE, 700)
+      txt(obj(so, "Sub", new vec3(0, -2.4, 0.6)), `${partCount(p)} parts · ${p.steps.length} steps`, 64, 14, 2.4,
+        DIM_CYAN, 500)
+    })
+    this.chooser.enabled = false
   }
 
   private buildWorkArea(): void {
-    this.matRoot = obj(this.root, "FP_WorkArea")
-    this.matRoot.enabled = false
-
-    // Work mat: translucent glow on an additive display (dim fill + bright edge).
-    const mat = obj(this.matRoot, "FP_Mat")
-    const g = new Geo()
-    g.box(vec3.zero(), MAT_W, MAT_T, MAT_D, MAT_FILL, true)
-    g.outline(new vec3(0, MAT_T / 2 + 0.1, 0), MAT_W, MAT_D, 0.6, EDGE)
-    visual(mat, g.mesh(), this.matSurfaceMat)
-
-    this.buildRoot = obj(this.matRoot, "FP_Build", BUILD_POS)
+    this.outline = obj(this.areaRoot, "FP_AreaOutline")
+    visual(this.outline, new Geo().mesh(), this.outlineMat)
+    this.outline.enabled = false
+    this.layoutRoot = obj(this.areaRoot, "FP_Layout")
+    this.buildRoot = obj(this.areaRoot, "FP_Build")
     this.ghostRoot = obj(this.buildRoot, "FP_Ghost")
-    this.buildGhosts()
-
-    this.buildTray()
-    this.arrow = obj(this.matRoot, "FP_Arrow")
+    this.arrow = obj(this.areaRoot, "FP_Arrow")
     this.arrowVisual = visual(this.arrow, new Geo().mesh(), this.arrowMat)
-
-    this.buildCard()
-    this.buildHint()
-    this.buildCompletion()
+    this.arrow.enabled = false
 
     this.clickEmitter = obj(this.buildRoot, "FP_ClickEmitter")
     this.clickAudio = this.clickEmitter.createComponent("Component.AudioComponent") as AudioComponent
     this.clickAudio.audioTrack = CLICK_SFX
     try {
+      // Spatial audio needs a listener on the camera (the head).
+      const camSo = this.cam
+      if (!camSo.getComponent("Component.AudioListenerComponent")) {
+        camSo.createComponent("Component.AudioListenerComponent")
+      }
       this.clickAudio.spatialAudio.enabled = true
     } catch (e) {
-      print("[FLATPACK] spatial audio unavailable: " + e)
+      // Spatial audio unavailable: the click plays flat.
     }
-    this.errorAudio = obj(this.matRoot, "FP_ErrorTone").createComponent("Component.AudioComponent") as AudioComponent
+    this.errorAudio = obj(this.areaRoot, "FP_ErrorTone").createComponent("Component.AudioComponent") as AudioComponent
     this.errorAudio.audioTrack = ERROR_SFX
+    this.chimeAudio = obj(this.box, "FP_Chime").createComponent("Component.AudioComponent") as AudioComponent
+    this.chimeAudio.audioTrack = CHIME_SFX
   }
 
-  private buildGhosts(): void {
-    STEPS.forEach((s, i) => {
-      const gso = obj(this.ghostRoot, `FP_Ghost_${i + 1}_${s.type}`, s.pos, s.rot)
+  private buildHud(): void {
+    this.hud = obj(this.root, "FP_Hud")
+
+    // Step card + Done.
+    this.card = obj(this.hud, "FP_Card")
+    plate(this.card, CARD_W, CARD_H, PLATE)
+    this.counterText = txt(obj(this.card, "FP_Counter", new vec3(0, CARD_H / 2 - 1.9, 0.5)), "Step 1/7", 70,
+      CARD_W - 3, 2.4, DIM_CYAN, 600)
+    this.instructionText = txt(obj(this.card, "FP_Instruction", new vec3(0, -1.1, 0.5)), "", 92, CARD_W - 3, 5.8,
+      WHITE, 700, true)
+    this.doneBtn = obj(this.card, "FP_DoneButton", new vec3(CARD_W / 2 + 1.2 + BTN_D / 2, 0, 0.5))
+    this.pinchButton(this.doneBtn, "Done", new vec3(BTN_D, BTN_D, 1), "Primary", () => this.pressDone(), "Round")
+    this.card.enabled = false
+
+    // Mistake hint overlays the card.
+    this.hint = obj(this.hud, "FP_MistakeHint", new vec3(0, 0, 1.2))
+    plate(this.hint, CARD_W, CARD_H, PLATE_WARN)
+    this.hintText = txt(obj(this.hint, "FP_MistakeText", new vec3(0, 0, 0.5)), "", 100, CARD_W - 2, 4, AMBER, 700)
+    this.hint.enabled = false
+
+    // Inventory: one line + Start.
+    this.invCard = obj(this.hud, "FP_InventoryCard")
+    plate(this.invCard, CARD_W, CARD_H, PLATE)
+    txt(obj(this.invCard, "FP_InventoryText", new vec3(0, 0, 0.5)), "Check your parts", 110, CARD_W - 3, 4, WHITE,
+      700)
+    this.pinchButton(obj(this.invCard, "FP_StartButton", new vec3(CARD_W / 2 + 1.2 + BTN_D / 2, 0, 0.5)), "Start",
+      new vec3(BTN_D, BTN_D, 1), "Primary", () => this.startBuild(), "Round")
+    this.invCard.enabled = false
+
+    // Completion: "Table assembled · 01:23", small logo, Build another.
+    this.completeCard = obj(this.hud, "FP_CompletionCard")
+    // Card + button must fit the display width (~57 cm at 100 cm): the pair is centred as a group.
+    const cw = CARD_W, bw = 12.5, gap = 1.2
+    const body = obj(this.completeCard, "FP_CompleteBody", new vec3(-(gap + bw) / 2, 0, 0))
+    plate(body, cw, CARD_H + 2, PLATE, 1.5)
+    this.completeText = txt(obj(body, "FP_CompleteTitle", new vec3(0, 2, 0.5)), "", 92, cw - 2, 4, WHITE, 700)
+    this.logo(body, "FP_CompleteLogo", new vec3(0, -3.2, 0.5), 11)
+    const ba = obj(body, "FP_BuildAnother", new vec3(cw / 2 + gap + bw / 2, 0, 0.5))
+    this.pinchButton(ba, "Build another", new vec3(bw, 5, 1), "Primary", () => this.buildAnother(), "Capsule")
+    this.completeCard.enabled = false
+  }
+
+  /**
+   * A UIKit button that takes pinches. A fingertip resting on a button (e.g. hovering it before
+   * pinching) completes a near-field poke press with no pinch, and the pinch that follows is a
+   * second press: one gesture fired twice. So a poke-mode press only counts if a hand pinched
+   * during it; ray (Indirect) and Direct pinches always count.
+   */
+  private pinchButton(so: SceneObject, label: string, size: vec3, style: string, onPress: () => void,
+      shape = "Rectangle"): Button {
+    const b = so.createComponent(Button.getTypeName()) as Button
+    b.setVariant({shape, style})
+    b.size = size
+    if (label) txt(obj(so, "Label", new vec3(0, 0, 0.6)), label, size.y < 6 ? 72 : 90, size.x, 3, WHITE, 700)
+    let pressStart = 0
+    let pressPoke = false
+    // The Interactable exists only once the button has initialized (replay event).
+    b.onInitialized.add(() => {
+      const bi = so.getComponent(Interactable.getTypeName()) as Interactable
+      if (!bi) return
+      bi.onTriggerStart.add((e: InteractorEvent) => {
+        pressStart = this.clock
+        pressPoke = !!e.interactor && e.interactor.activeTargetingMode === TargetingMode.Poke
+      })
+    })
+    b.onTriggerUp.add(() => {
+      if (pressPoke && this.lastPinchAt < pressStart) return
+      onPress()
+    })
+    return b
+  }
+
+  // ─── Product build-out ──────────────────────────────────────────────────
+
+  private clearProduct(): void {
+    for (const p of this.parts) p.so.destroy()
+    for (const t of this.tags) t.so.destroy()
+    for (const g of this.ghosts) g.destroy()
+    this.parts = []
+    this.tags = []
+    this.ghosts = []
+    this.ghostMats = []
+    this.ghostAlpha = []
+    this.tweens = []
+    this.pops = []
+    this.flashPart = null
+    this.flashTag = null
+    this.wrongHeld = null
+    const bt = this.buildRoot.getTransform()
+    bt.setLocalRotation(Q0)
+    bt.setLocalScale(vec3.one())
+  }
+
+  private createProduct(p: ProductDef): void {
+    this.clearProduct()
+    this.product = p
+    this.buildRoot.getTransform().setLocalPosition(p.buildPos)
+    const kindOf = (l: string) => p.kinds.find((k) => k.letter === l) as KindDef
+
+    p.steps.forEach((s, i) => {
+      const gso = obj(this.ghostRoot, `FP_Ghost_${i + 1}_${s.letter}`, s.pos, s.rot)
       const m = GLOW_MAT.clone()
       m.mainPass.blendMode = BlendMode.Add
       m.mainPass.baseColor = new vec4(0, 0, 0, 1)
-      visual(gso, ghostGeo(s.type).mesh(), m)
+      visual(gso, ghostGeo(kindOf(s.letter)).mesh(), m)
       gso.enabled = false
       this.ghosts.push(gso)
       this.ghostMats.push(m)
       this.ghostAlpha.push(0)
     })
-  }
 
-  private buildTray(): void {
-    this.tray = obj(this.matRoot, "FP_Tray", TRAY_POS, quat.fromEulerAngles(0, deg(TRAY_YAW_DEG), 0))
-    const plate = obj(this.tray, "FP_TrayPlate")
-    const g = new Geo()
-    g.box(new vec3(TRAY_DX, 0, TRAY_DZ), TRAY_W, 1, TRAY_D, MAT_FILL, true)
-    g.outline(new vec3(TRAY_DX, 0.6, TRAY_DZ), TRAY_W, TRAY_D, 0.6, EDGE)
-    visual(plate, g.mesh(), this.matSurfaceMat)
-
-    // Tabletop at the back; shelf back-right, its left edge clear of the tabletop's centre.
-    const lean = deg(BOARD_LEAN_DEG)
-    const boardR = quat.fromEulerAngles(deg(90) - lean, 0, 0)
-    const boardY = (w: number) => 0.7 + (w / 2) * Math.cos(lean)
-    this.addPart("top", "top", new vec3(4, boardY(TOP.w), -7), boardR, new vec3(TOP.w, TOP.t + 2, TOP.w))
-    this.addPart("shelf", "shelf", new vec3(26, boardY(SHELF.w), -1), boardR,
-      new vec3(SHELF.w, SHELF.t + 2, SHELF.w))
-    // Legs stand upright 6 cm apart, left of the tabletop's centre, so none hides another.
-    ;[-19, -13, -7, -1].forEach((x, i) =>
-      this.addPart(`leg${i + 1}`, "leg", new vec3(x, 0.5 + LEG.h / 2, 8), Q0,
-        new vec3(LEG.w + 1.5, LEG.h, LEG.w + 1.5)))
-    this.addPart("bolts", "bolts", new vec3(-10, 1.5, 20), Q0, new vec3(14, 4, 9))
-  }
-
-  private addPart(name: string, type: PartType, pos: vec3, rot: quat, colliderSize: vec3): void {
-    const so = obj(this.tray, `FP_Part_${name}`, pos, rot)
-    const vis = obj(so, "Visual")
-    const visuals: RenderMeshVisual[] = []
-    if (type === "bolts") {
-      visuals.push(visual(vis, partGeo("bolts", METAL, BOLT_TRAY, BOLT_TRAY_ROT).mesh(), PART_MAT))
-    } else {
-      visuals.push(visual(vis, partGeo(type, WOOD).mesh(), PART_MAT))
-    }
-    const collider = boxCollider(so, colliderSize)
-    const interactable = so.createComponent(Interactable.getTypeName()) as Interactable
-    const manip = so.createComponent(InteractableManipulation.getTypeName()) as InteractableManipulation
-    manip.setCanTranslate(true)
-    manip.setCanRotate(false)
-    manip.setCanScale(false)
-    this.parts.push({name, type, so, visuals, slotPos: pos, slotRot: rot, interactable, manip, collider,
-      placed: false, held: false})
-  }
-
-  private buildCard(): void {
-    this.card = obj(this.matRoot, "FP_Card", CARD_POS)
-    this.card.createComponent("Component.Canvas")
-    const plate = this.card.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
-    plate.size = new vec2(CARD_W, CARD_H)
-    plate.cornerRadius = 1.2
-    plate.backgroundColor = PLATE
-    const counter = obj(this.card, "FP_Counter", new vec3(0, CARD_H / 2 - 2, 0.6))
-    this.counterText = txt(counter, "Step 1/7", 80, CARD_W - 3, 2.6, DIM_CYAN, 600)
-    const instr = obj(this.card, "FP_Instruction", new vec3(0, -1.2, 0.6))
-    this.instructionText = txt(instr, "", 100, CARD_W - 3, 6.6, WHITE, 700, true)
-
-    this.doneBtn = obj(this.card, "FP_DoneButton", new vec3(CARD_W / 2 + 1.5 + DONE_D / 2, 0, 0.6))
-    const b = this.doneBtn.createComponent(Button.getTypeName()) as Button
-    b.setVariant({shape: "Round", style: "Primary"})
-    b.size = new vec3(DONE_D, DONE_D, 1)
-    const lbl = obj(this.doneBtn, "Label", new vec3(0, 0, 0.6))
-    txt(lbl, "Done", 100, DONE_D, 3, WHITE, 700)
-    // Done takes pinches. A fingertip resting on the button (e.g. hovering it before pinching)
-    // completes a near-field poke press with no pinch, and the pinch that follows is a second
-    // press: one gesture advanced two steps. So a poke-mode press only counts if a hand pinched
-    // during it; ray (Indirect) and Direct pinches always count.
-    // The Interactable exists only once the button has initialized (replay event: it also fires
-    // if initialization already happened).
-    b.onInitialized.add(() => {
-      const bi = this.doneBtn.getComponent(Interactable.getTypeName()) as Interactable
-      if (!bi) return
-      bi.onTriggerStart.add((e: InteractorEvent) => {
-        this.donePressStart = this.clock
-        this.donePressPoke = !!e.interactor && e.interactor.activeTargetingMode === TargetingMode.Poke
-      })
+    p.slots.forEach((sl, i) => {
+      const k = kindOf(sl.letter)
+      const so = obj(this.layoutRoot, `FP_Part_${sl.name}`, sl.pos, sl.rot)
+      const vis = visual(obj(so, "Visual"), partGeo(k, true, i * 3.7 + 1).mesh(), PART_MAT)
+      let colSize: vec3
+      if (k.pegs) {
+        const n = k.pegs.layout.length
+        colSize = new vec3(n * 2 + 6, 4, k.pegs.len + 3)
+      } else colSize = k.dims.add(new vec3(1.5, 2, 1.5))
+      const collider = boxCollider(so, colSize)
+      const interactable = so.createComponent(Interactable.getTypeName()) as Interactable
+      const manip = so.createComponent(InteractableManipulation.getTypeName()) as InteractableManipulation
+      manip.setCanTranslate(true)
+      manip.setCanRotate(false)
+      manip.setCanScale(false)
+      so.enabled = false   // shown when the parts fly out of the box
+      const part: Part = {name: sl.name, letter: sl.letter, kind: k, so, visual: vis, slotPos: sl.pos, slotRot: sl.rot,
+        interactable, collider, manip, placed: false, held: false}
+      manip.onManipulationStart.add(() => this.onGrab(part))
+      manip.onManipulationEnd.add(() => this.onRelease(part))
+      this.parts.push(part)
     })
-    try {
-      const hands = HandInputData.getInstance()
-      for (const h of ["left", "right"] as const) hands.getHand(h).onPinchDown.add(() => (this.lastPinchAt = this.clock))
-    } catch (e) {
-      // No hand tracking (e.g. mouse-only preview): poke presses then never count; rays still do.
+
+    // Letter tags turned toward the eye (fixed once the area is laid out).
+    const eye = this.areaRoot.getTransform().getInvertedWorldTransform()
+      .multiplyPoint(this.cam.getTransform().getWorldPosition())
+    for (const t of p.tags) {
+      const so = obj(this.layoutRoot, `FP_Tag_${t.letter}`, t.pos, facing(eye.sub(t.pos)))
+      plate(so, 7.5, 3.8, PLATE, 1.9)
+      const text = txt(obj(so, "Text", new vec3(0, 0, 0.3)), "", 96, 7, 3, WHITE, 700)
+      const tag: Tag = {letter: t.letter, so, text, kind: kindOf(t.letter)}
+      this.tags.push(tag)
+      this.refreshTag(tag)
+      so.enabled = false
     }
-    b.onTriggerUp.add(() => {
-      if (this.donePressPoke && this.lastPinchAt < this.donePressStart) return
-      this.pressDone()
+
+    const og = new Geo()
+    og.corners(vec3.zero(), p.footprint.x + 12, p.footprint.y + 12, 7, 0.5, EDGE)
+    ;(this.outline.getComponent("Component.RenderMeshVisual") as RenderMeshVisual).mesh = og.mesh()
+    this.outline.getTransform().setLocalPosition(new vec3(p.buildPos.x, 0.1, p.buildPos.z))
+
+    this.boxLabelName.text = p.boxName
+    this.boxLabelSub.text = `FLATPACK · ${partCount(p)} parts`
+  }
+
+  private remaining(tag: Tag): number {
+    const ps = this.parts.filter((p) => p.letter === tag.letter)
+    if (tag.kind.pegs) return ps.some((p) => !p.placed) ? tag.kind.qty : 0
+    return ps.filter((p) => !p.placed).length
+  }
+
+  private refreshTag(tag: Tag): void {
+    const n = this.remaining(tag)
+    tag.text.text = n > 1 ? `${tag.letter} ×${n}` : tag.letter
+    if (n === 0) tag.so.enabled = false
+  }
+
+  // ─── Placement ──────────────────────────────────────────────────────────
+
+  /** Lay the work area on the floor straight ahead of the user (until the box is scanned). */
+  private placeArea(): void {
+    const ct = this.cam.getTransform()
+    const o = ct.getWorldPosition()
+    const f = ct.getWorldRotation().multiplyVec3(new vec3(0, 0, -1))
+    const flat = new vec3(f.x, 0, f.z)
+    const d = flat.length > 0.01 ? flat.normalize() : new vec3(0, 0, -1)
+    const y = this.floorFound ? this.floorY : o.y - FLOOR_FALLBACK
+    const pos = new vec3(o.x + d.x * AREA_DIST, y, o.z + d.z * AREA_DIST)
+    const t = this.areaRoot.getTransform()
+    t.setWorldPosition(pos)
+    t.setWorldRotation(RY(Math.atan2(-d.x, -d.z) * 180 / Math.PI))
+    // Splash / chooser face the eye.
+    const eye = t.getInvertedWorldTransform().multiplyPoint(o)
+    const r = facing(eye.sub(SPLASH_POS))
+    this.splash.getTransform().setLocalRotation(r)
+    this.chooser.getTransform().setLocalRotation(r)
+    this.scanHint.getTransform().setWorldRotation(facing(o.sub(this.scanHint.getTransform().getWorldPosition())))
+  }
+
+  /** Floor height from World Query: a ray from the eye through the work area spot. */
+  private probeFloor(dt: number): void {
+    if (!this.hitSession || this.areaSet) return
+    this.probeTimer -= dt
+    if (this.probeTimer > 0) return
+    this.probeTimer = 0.25
+    const o = this.cam.getTransform().getWorldPosition()
+    const spot = this.areaRoot.getTransform().getWorldPosition()
+    const end = o.add(spot.sub(o).uniformScale(2.5))
+    this.hitSession.hitTest(o, end, (r: WorldQueryHitTestResult | null) => {
+      if (!r || this.areaSet || r.normal.y < 0.85) return
+      if (!this.floorFound || Math.abs(r.position.y - this.floorY) > 1) {
+        this.floorY = r.position.y
+        this.floorFound = true
+        this.placeArea()
+      }
     })
-    this.card.enabled = false
-  }
-
-  private buildHint(): void {
-    this.hint = obj(this.matRoot, "FP_MistakeHint", HINT_POS)
-    this.hint.createComponent("Component.Canvas")
-    const plate = this.hint.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
-    plate.size = new vec2(CARD_W, CARD_H)
-    plate.cornerRadius = 1.2
-    plate.backgroundColor = PLATE_WARN
-    const t = obj(this.hint, "FP_MistakeText", new vec3(0, 0, 0.6))
-    this.hintText = txt(t, "", 90, CARD_W - 2, 4, AMBER, 700)
-    this.hint.enabled = false
-  }
-
-  private buildCompletion(): void {
-    this.completeCard = obj(this.matRoot, "FP_CompletionCard", CARD_POS.add(new vec3(0, 1, 0)))
-    this.completeCard.createComponent("Component.Canvas")
-    const plate = this.completeCard.createComponent(RoundedRectangle.getTypeName()) as RoundedRectangle
-    plate.size = new vec2(CARD_W, 13)
-    plate.cornerRadius = 1.5
-    plate.backgroundColor = PLATE
-    txt(obj(this.completeCard, "FP_CompleteTitle", new vec3(0, 2.5, 0.6)), "Table assembled", 130, CARD_W - 2, 4,
-      WHITE, 700)
-    this.completeTime = txt(obj(this.completeCard, "FP_CompleteTime", new vec3(0, -2.8, 0.6)), "Total time 00:00",
-      100, CARD_W - 2, 3, DIM_CYAN, 600)
-    this.completeCard.enabled = false
-  }
-
-  // ─── Interaction wiring ─────────────────────────────────────────────────
-
-  private bindInteractions(): void {
-    const ri = this.reticle.getComponent(Interactable.getTypeName()) as Interactable
-    // Place on release so the pinch completes before the reticle hides.
-    ri.onTriggerEnd.add(() => this.placeSurface())
-    for (const p of this.parts) {
-      p.manip.onManipulationStart.add(() => this.onGrab(p))
-      p.manip.onManipulationEnd.add(() => this.onRelease(p))
-    }
   }
 
   // ─── Flow ───────────────────────────────────────────────────────────────
 
-  /** Place the work surface at the reticle (what a pinch on the reticle does). */
-  placeSurface(): void {
-    if (this.placed) return
-    this.placed = true
-    const pos = this.reticle.getTransform().getWorldPosition()
-    const camPos = this.cam.getTransform().getWorldPosition()
-    const to = new vec3(camPos.x - pos.x, 0, camPos.z - pos.z)
-    const yaw = to.length > 0.001 ? Math.atan2(to.x, to.z) : 0
-    const t = this.matRoot.getTransform()
-    t.setWorldPosition(pos)
-    t.setWorldRotation(quat.fromEulerAngles(0, yaw, 0))
-    this.reticle.enabled = false
-    this.matRoot.enabled = true
+  private showSplash(): void {
+    this.phase = "splash"
+    this.box.enabled = true
+    this.box.getTransform().setLocalScale(vec3.one())
+    this.splash.enabled = true
+    this.chooser.enabled = false
+    this.scanHint.enabled = true
+    this.scanHintText.text = "Pinch the label to scan"
+    this.scanHintText.textFill.color = DIM_CYAN
+    this.boxLabel.getComponent("Physics.ColliderComponent").enabled = true
+  }
+
+  private showChooser(): void {
+    if (this.phase !== "splash" && this.phase !== "complete" && this.phase !== "chooser") return
+    this.phase = "chooser"
+    this.splash.enabled = false
+    this.chooser.enabled = true
+    this.box.enabled = true
+  }
+
+  /** Box-label pinch (the scan stand-in): scan the product printed on the box. */
+  scanBox(): void {
+    if (this.phase !== "splash" && this.phase !== "chooser") return
+    this.beginScan(this.product)
+  }
+
+  /** Chooser button: put that product's label on the box and scan it. */
+  selectProduct(id: string): void {
+    if (this.phase !== "chooser" && this.phase !== "splash") return
+    const p = PRODUCTS.find((x) => x.id === id)
+    if (!p) return
+    this.beginScan(p)
+  }
+
+  private beginScan(p: ProductDef): void {
+    this.areaSet = true
+    this.createProduct(p)
+    this.phase = "scanning"
+    this.splash.enabled = false
+    this.chooser.enabled = false
+    this.scanHintText.text = "Scanning…"
+    this.scanHintText.textFill.color = CYAN
+    this.boxLabel.getComponent("Physics.ColliderComponent").enabled = false
+    this.scanBar.enabled = true
+    this.scanT = 0
+  }
+
+  private finishScan(): void {
+    this.scanBar.enabled = false
+    this.scanCount++
+    this.chimeAudio.play(1)
+    this.showInventory()
+  }
+
+  /** Parts fly out of the box and lie down on the floor with their letter tags. */
+  private showInventory(): void {
+    this.phase = "inventory"
+    this.layoutRoot.enabled = true
+    this.buildRoot.enabled = true
+    const from = BOX_POS.add(new vec3(0, BOX_H * 0.6, 0))
+    this.parts.forEach((p, i) => {
+      p.so.enabled = true
+      const t = p.so.getTransform()
+      t.setLocalPosition(from)
+      t.setLocalScale(vec3.one().uniformScale(0.25))
+      this.tweens.push({so: p.so, fromP: from, toP: p.slotPos, fromR: Q0, toR: p.slotRot, fromS: 0.25, toS: 1,
+        t: 0, dur: FLY_S, delay: 0.15 + i * FLY_STAGGER_S, arc: 22})
+    })
+    const landed = 0.15 + this.parts.length * FLY_STAGGER_S + FLY_S
+    // The emptied box folds away.
+    this.tweens.push({so: this.box, fromP: BOX_POS, toP: BOX_POS.add(new vec3(0, -BOX_H / 2, 0)), fromR: Q0, toR: Q0,
+      fromS: 1, toS: 0.01, t: 0, dur: 0.45, delay: landed - 0.3, arc: 0, done: () => (this.box.enabled = false)})
+    // Tags pop in as the parts settle, then the work area outline and the card.
+    for (const tag of this.tags) {
+      if (this.remaining(tag) === 0) continue
+      tag.so.enabled = true
+      tag.so.getTransform().setLocalScale(vec3.one().uniformScale(0.01))
+      const pos = tag.so.getTransform().getLocalPosition()
+      const rot = tag.so.getTransform().getLocalRotation()
+      this.tweens.push({so: tag.so, fromP: pos, toP: pos, fromR: rot, toR: rot, fromS: 0.01, toS: 1, t: 0, dur: 0.3,
+        delay: landed - 0.1, arc: 0})
+    }
+    this.outline.enabled = true
+    this.outlineMat.mainPass.baseColor = new vec4(0, 0, 0, 1)
+    this.invCard.enabled = true
+    this.card.enabled = false
+    this.completeCard.enabled = false
+  }
+
+  /** Start button: first step. */
+  startBuild(): void {
+    if (this.phase !== "inventory") return
+    // Finish any part still flying so every slot is final.
+    this.flushTweens()
+    this.phase = "build"
+    this.invCard.enabled = false
     this.card.enabled = true
     this.startTime = this.clock
     this.step = 0
     this.showStep()
   }
 
+  private flushTweens(): void {
+    for (const tw of this.tweens.slice()) {
+      const tr = tw.so.getTransform()
+      tr.setLocalPosition(tw.toP)
+      tr.setLocalRotation(tw.toR)
+      tr.setLocalScale(vec3.one().uniformScale(tw.toS))
+      if (tw.done) tw.done()
+    }
+    this.tweens = []
+  }
+
+  /** Build another: back to the chooser with the box. */
+  buildAnother(): void {
+    if (this.phase !== "complete") return
+    this.clearProduct()
+    this.completeCard.enabled = false
+    this.outline.enabled = false
+    this.buildRoot.getTransform().setLocalPosition(this.product.buildPos)
+    this.box.getTransform().setLocalPosition(BOX_POS)
+    this.box.getTransform().setLocalScale(vec3.one())
+    this.box.enabled = true
+    this.boxLabel.getComponent("Physics.ColliderComponent").enabled = true
+    this.scanHint.enabled = true
+    this.scanHintText.text = "Pinch the label to scan"
+    this.scanHintText.textFill.color = DIM_CYAN
+    this.step = 0
+    this.phase = "complete"
+    this.showChooser()
+  }
+
   /** The Done button: completes the current step with the next correct part. */
   pressDone(): void {
-    if (!this.placed || this.step >= STEPS.length) return
+    if (this.phase !== "build" || this.step >= this.product.steps.length) return
     // One press = one step: ignore repeats inside the cooldown and while the previous part is
     // still flying in (its step has not advanced, so a second press would place another part).
     if (this.committing || this.clock - this.lastDoneAt < DONE_COOLDOWN_S) return
     this.lastDoneAt = this.clock
-    const s = STEPS[this.step]
-    const part = this.parts.find((p) => !p.placed && p.type === s.type && !p.held) ??
-      this.parts.find((p) => !p.placed && p.type === s.type)
+    const s = this.product.steps[this.step]
+    const part = this.parts.find((p) => !p.placed && p.letter === s.letter && !p.held) ??
+      this.parts.find((p) => !p.placed && p.letter === s.letter)
     if (!part) return
     this.commitPart(part, true)
   }
 
   private onGrab(p: Part): void {
     p.held = true
-    if (!this.placed || p.placed || this.step >= STEPS.length) return
-    const expected = STEPS[this.step].type
-    if (p.type !== expected) {
+    if (this.phase !== "build" || p.placed) return
+    const want = this.product.steps[this.step].letter
+    if (p.letter !== want) {
       this.wrongHeld = p
-      this.showMistake(p.type, expected)
+      this.showMistake(p.letter, want)
     } else this.hideMistake()
   }
 
@@ -706,18 +1314,17 @@ export class FlatpackController extends BaseScriptComponent {
     p.held = false
     if (this.wrongHeld === p) this.wrongHeld = null
     if (p.placed) return
-    if (this.placed && this.step < STEPS.length && p.type === STEPS[this.step].type) {
+    if (this.phase === "build" && p.letter === this.product.steps[this.step].letter) {
       const ghostW = this.ghosts[this.step].getTransform().getWorldPosition()
-      // View-aligned snap: a far-field ray (and the preview mouse) moves the part well across
-      // the view but poorly in depth, so the part must line up with the ghost as seen from the
-      // eye (SNAP_CM off the eye->part ray): held anywhere in front of the ghost, or up to
+      // View-aligned snap: a far-field ray (and the preview mouse) moves the part well across the
+      // view but poorly in depth, so the part must line up with the ghost as seen from the eye
+      // (SNAP_CM off the eye->part ray): held anywhere in front of the ghost, or up to
       // SNAP_DEPTH_CM past it. Releasing it "over" the ghost is what the user sees as a drop.
       const pw = p.so.getTransform().getWorldPosition()
       const ray = pw.sub(this.cam.getTransform().getWorldPosition()).normalize()
       const off = ghostW.sub(pw)
       const along = off.dot(ray)
       const perp = off.sub(ray.uniformScale(along)).length
-      // along > 0: the part is between the eye and the ghost (held up in front of it).
       if (perp <= SNAP_CM && along >= -SNAP_DEPTH_CM) {
         this.commitPart(p, false)
         return
@@ -738,7 +1345,7 @@ export class FlatpackController extends BaseScriptComponent {
   simulateRelease(name: string, atGhost: boolean): boolean {
     const p = this.parts.find((x) => x.name === name)
     if (!p) return false
-    if (atGhost && this.step < STEPS.length) {
+    if (atGhost && this.step < this.product.steps.length) {
       p.so.getTransform().setWorldPosition(this.ghosts[this.step].getTransform().getWorldPosition())
     }
     this.onRelease(p)
@@ -746,19 +1353,18 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   private commitPart(p: Part, animate: boolean): void {
-    const s = STEPS[this.step]
+    const s = this.product.steps[this.step]
     const stepIndex = this.step
     p.placed = true
     p.interactable.enabled = false
     p.manip.enabled = false
     // Placed parts are not interactive: drop the collider so it never blocks a grab of a part
-    // still in the rack behind the table.
+    // still in the layout.
     p.collider.enabled = false
     p.so.setParentPreserveWorldTransform(this.buildRoot)
-    if (p.type === "bolts") {
-      // Swap bolt layout: lying in the tray -> vertical through the shelf corners.
-      p.visuals[0].mesh = partGeo("bolts", METAL, BOLT_BUILD, Q0).mesh()
-    }
+    if (p.kind.pegs) p.visual.mesh = partGeo(p.kind, false, 0).mesh()
+    const tag = this.tags.find((t) => t.letter === p.letter)
+    if (tag) this.refreshTag(tag)
     this.hideMistake()
     this.committing = true
     const finish = () => {
@@ -768,68 +1374,66 @@ export class FlatpackController extends BaseScriptComponent {
       this.lastDoneAt = this.clock
       this.advance(stepIndex, s)
     }
+    // The arrow hides at once (before finish() may show the next step's arrow); the ghost fades
+    // out (update) while the part flies in.
+    this.arrow.enabled = false
+    const t = p.so.getTransform()
+    t.setLocalScale(vec3.one())
     if (animate) {
-      const t = p.so.getTransform()
-      this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: s.pos, fromR: t.getLocalRotation(),
-        toR: s.rot, t: 0, dur: 0.45, done: finish})
+      this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: s.pos, fromR: t.getLocalRotation(), toR: s.rot,
+        fromS: 1, toS: 1, t: 0, dur: 0.5, delay: 0, arc: 12, done: finish})
     } else {
-      p.so.getTransform().setLocalPosition(s.pos)
-      p.so.getTransform().setLocalRotation(s.rot)
+      t.setLocalPosition(s.pos)
+      t.setLocalRotation(s.rot)
       finish()
     }
-    // The arrow hides at once; the ghost fades out (update) while the part flies in.
-    this.arrow.enabled = false
   }
 
   private advance(stepIndex: number, s: StepDef): void {
-    // Spatial click at the target.
     this.clickEmitter.getTransform().setLocalPosition(s.pos)
     this.clickAudio.play(1)
     this.clickCount++
     this.lastClickStep = stepIndex
-    // Subtle pop on the part that just snapped in.
     const placed = this.parts.find((p) => p.placed && p.so.getTransform().getLocalPosition().distance(s.pos) < 0.01)
     if (placed) this.pops.push({so: placed.so, t: 0})
     this.step = stepIndex + 1
-    if (this.step >= STEPS.length) this.complete()
+    if (this.step >= this.product.steps.length) this.complete()
     else this.showStep()
   }
 
   private showStep(): void {
-    const s = STEPS[this.step]
-    this.counterText.text = `Step ${this.step + 1}/${STEPS.length}`
+    const s = this.product.steps[this.step]
+    this.counterText.text = `Step ${this.step + 1}/${this.product.steps.length}`
     this.instructionText.text = s.text
-    // The new ghost fades in (update); any previous one keeps fading out.
     const g = this.ghosts[this.step]
     g.enabled = true
     this.ghostAlpha[this.step] = 0
-    this.ghostShownAt = this.clock
     this.rebuildArrow()
   }
 
   private rebuildArrow(): void {
-    const s = STEPS[this.step]
-    const part = this.parts.find((p) => !p.placed && p.type === s.type)
+    const s = this.product.steps[this.step]
+    const part = this.parts.find((p) => !p.placed && p.letter === s.letter)
     if (!part) {
       this.arrow.enabled = false
       return
     }
-    const inv = this.matRoot.getTransform().getInvertedWorldTransform()
+    const inv = this.areaRoot.getTransform().getInvertedWorldTransform()
     const a = inv.multiplyPoint(part.so.getTransform().getWorldPosition())
     const b = inv.multiplyPoint(this.ghosts[this.step].getTransform().getWorldPosition())
-    // Start just above the slot, end just above the ghost, arc up between them.
-    // Legs stand upright in the rack: start on the leg's user-facing side so the arc stays in view.
-    const p0 = a.add(part.type === "leg" ? new vec3(0, 4, LEG.w / 2 + 2) : new vec3(0, 6, 0))
-    const p2 = b.add(new vec3(0, s.type === "leg" ? LEG.h / 2 + 4 : 5, 0))
-    // Arc up, and bow sideways (to the user's left) so the path still reads when the part
-    // travels toward the user (e.g. rack at the back -> a front leg corner).
+    const k = part.kind
+    const halfH = k.pegs ? 3 : k.dims.y / 2
+    const p0 = a.add(new vec3(0, 5, 0))
+    const p2 = b.add(new vec3(0, halfH + 4, 0))
+    // Arc up and bow a little to the user's left so the path reads even when it runs away from
+    // the user (layout in front -> build at the back).
     const flat = new vec3(p2.x - p0.x, 0, p2.z - p0.z)
     let side = flat.length > 0.01 ? new vec3(-flat.z, 0, flat.x).normalize() : new vec3(-1, 0, 0)
     if (side.x > 0) side = side.uniformScale(-1)
-    const lift = part.type === "leg" ? 8 : 22
-    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, lift, 0)).add(side.uniformScale(12))
+    const lift = 16 + Math.max(0, p2.y - p0.y) * 0.25
+    const p1 = p0.add(p2).uniformScale(0.5).add(new vec3(0, lift, 0)).add(side.uniformScale(6))
     const pts: vec3[] = []
-    const N = 20
+    const N = 22
     for (let i = 0; i <= N; i++) {
       const t = i / N
       const u = 1 - t
@@ -850,20 +1454,19 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   private returnToSlot(p: Part): void {
-    p.so.setParentPreserveWorldTransform(this.tray)
+    p.so.setParentPreserveWorldTransform(this.layoutRoot)
     const t = p.so.getTransform()
     this.tweens.push({so: p.so, fromP: t.getLocalPosition(), toP: p.slotPos, fromR: t.getLocalRotation(),
-      toR: p.slotRot, t: 0, dur: 0.35})
+      toR: p.slotRot, fromS: 1, toS: 1, t: 0, dur: 0.35, delay: 0, arc: 0})
   }
 
-  private showMistake(got: PartType, want: PartType): void {
-    const gotS = NAME_OF[got]
-    const wantS = NAME_OF[want]
-    this.hintText.text = `That's ${gotS}. Grab ${wantS}.`
+  private showMistake(got: string, want: string): void {
+    this.hintText.text = `That's ${got}. Grab ${want}.`
     this.hint.enabled = true
     this.hintUntil = this.clock + HINT_SECONDS
     this.errorAudio.play(1)
-    this.flashPart = this.parts.find((p) => !p.placed && p.type === want) ?? null
+    this.flashPart = this.parts.find((p) => !p.placed && p.letter === want) ?? null
+    this.flashTag = this.tags.find((t) => t.letter === want) ?? null
   }
 
   private hideMistake(): void {
@@ -871,47 +1474,90 @@ export class FlatpackController extends BaseScriptComponent {
     this.hintUntil = -1
     this.setFlash(false)
     this.flashPart = null
+    this.flashTag = null
   }
 
   private setFlash(on: boolean): void {
-    if (!this.flashPart) return
-    for (const v of this.flashPart.visuals) v.mainMaterial = on ? this.ghostMat : PART_MAT
+    if (this.flashPart) this.flashPart.visual.mainMaterial = on ? this.flashMat : PART_MAT
+    if (this.flashTag) this.flashTag.text.textFill.color = on ? AMBER : WHITE
   }
 
   private complete(): void {
+    this.phase = "complete"
     this.endTime = this.clock
     this.arrow.enabled = false   // ghosts fade out in update
-    this.tray.enabled = false
     this.card.enabled = false
     this.hint.enabled = false
-    this.completeTime.text = `Total time ${fmtTime(this.endTime - this.startTime)}`
-    this.completeCard.enabled = true
+    this.outline.enabled = false
+    this.layoutRoot.enabled = false
+    this.completionTime = fmtTime(this.endTime - this.startTime)
+    this.completeText.text = `${this.product.short} assembled · ${this.completionTime}`
+    const showCard = () => (this.completeCard.enabled = true)
+    const h = this.product.flipHeight
+    if (h > 0) {
+      // Built upside down: turn it over onto its feet.
+      const p0 = this.product.buildPos
+      this.tweens.push({so: this.buildRoot, fromP: p0, toP: p0.add(new vec3(0, h, 0)), fromR: Q0, toR: RX(180),
+        fromS: 1, toS: 1, t: 0, dur: 1.0, delay: 0.35, arc: 14, done: showCard})
+    } else {
+      this.pops.push({so: this.buildRoot, t: 0})
+      showCard()
+    }
   }
 
   // ─── Per-frame ──────────────────────────────────────────────────────────
 
   private update(dt: number): void {
     this.clock += dt
+    if (this.phase === "splash" || this.phase === "chooser") {
+      if (!this.areaSet) {
+        this.probeFloor(dt)
+      }
+      // Viewfinder brackets breathe to invite the pinch.
+      const k = 0.55 + 0.45 * Math.sin(this.clock * 3.2)
+      this.bracketMat.mainPass.baseColor = new vec4(k, k, k, 1)
+    }
+    if (this.scanT >= 0) {
+      this.scanT += dt
+      const u = Math.min(1, this.scanT / SCAN_S)
+      const z = -7 + 14 * (0.5 - 0.5 * Math.cos(u * Math.PI))
+      this.scanBar.getTransform().setLocalPosition(new vec3(0, 0.35, z))
+      this.bracketMat.mainPass.baseColor = new vec4(1, 1, 1, 1)
+      if (u >= 1) {
+        this.scanT = -1
+        this.finishScan()
+      }
+    }
+    this.updateHud(dt)
 
-    if (!this.placed) this.updateReticle()
-
-    // Tweens (Done-button fly-in, return to slot).
     for (let i = this.tweens.length - 1; i >= 0; i--) {
       const tw = this.tweens[i]
+      if (tw.delay > 0) {
+        tw.delay -= dt
+        continue
+      }
       tw.t = Math.min(1, tw.t + dt / tw.dur)
-      const e = 1 - Math.pow(1 - tw.t, 3)
+      const e = tw.t < 0.5 ? 4 * tw.t * tw.t * tw.t : 1 - Math.pow(-2 * tw.t + 2, 3) / 2
       const tr = tw.so.getTransform()
-      tr.setLocalPosition(vec3.lerp(tw.fromP, tw.toP, e))
+      tr.setLocalPosition(vec3.lerp(tw.fromP, tw.toP, e).add(new vec3(0, tw.arc * Math.sin(Math.PI * e), 0)))
       tr.setLocalRotation(quat.slerp(tw.fromR, tw.toR, e))
+      if (tw.fromS !== 1 || tw.toS !== 1) tr.setLocalScale(vec3.one().uniformScale(tw.fromS + (tw.toS - tw.fromS) * e))
       if (tw.t >= 1) {
         this.tweens.splice(i, 1)
         if (tw.done) tw.done()
       }
     }
 
+    // Work area outline fades in.
+    if (this.outline.enabled) {
+      const c = this.outlineMat.mainPass.baseColor
+      const k = Math.min(0.8, c.x + dt * 1.5)
+      this.outlineMat.mainPass.baseColor = new vec4(k, k, k, 1)
+    }
+
     // Ghosts: the current one fades in and pulses (1.2 s period); finished ones fade out.
     const wave = 0.5 + 0.5 * Math.sin((this.clock / GHOST_PERIOD) * Math.PI * 2)
-    const cur = this.placed && this.step < STEPS.length ? this.step : -1
+    const cur = this.phase === "build" ? this.step : -1
     for (let i = 0; i < this.ghosts.length; i++) {
       const g = this.ghosts[i]
       if (!g.enabled) continue
@@ -931,14 +1577,21 @@ export class FlatpackController extends BaseScriptComponent {
       }
     }
 
-    // Arrow fades in with each new step.
+    // The tag of the part to grab pulses gently.
+    const want = cur >= 0 ? this.product.steps[cur].letter : ""
+    for (const tag of this.tags) {
+      if (!tag.so.enabled || this.isTweening(tag.so)) continue
+      const s = tag.letter === want ? 1 + 0.12 * wave : 1
+      tag.so.getTransform().setLocalScale(vec3.one().uniformScale(s))
+      if (tag !== this.flashTag) tag.text.textFill.color = tag.letter === want ? vec4.lerp(WHITE, CYAN, wave) : WHITE
+    }
+
     if (this.arrow.enabled && this.arrowAlpha < 1) {
       this.arrowAlpha = Math.min(1, this.arrowAlpha + dt / ARROW_FADE_S)
       const k = this.arrowAlpha * this.arrowAlpha * (3 - 2 * this.arrowAlpha)
       this.arrowMat.mainPass.baseColor = new vec4(k, k, k, 1)
     }
 
-    // Snap pop: a quick 7% swell and settle on the part that just clicked in.
     for (let i = this.pops.length - 1; i >= 0; i--) {
       const p = this.pops[i]
       p.t = Math.min(1, p.t + dt / POP_S)
@@ -947,75 +1600,122 @@ export class FlatpackController extends BaseScriptComponent {
       if (p.t >= 1) this.pops.splice(i, 1)
     }
 
-    // Mistake hint timeout + correct-part flash.
     if (this.hintUntil > 0) {
       if (this.clock >= this.hintUntil && !this.wrongHeld) this.hideMistake()
       else this.setFlash(Math.floor(this.clock / 0.25) % 2 === 0)
     }
   }
 
-  private updateReticle(): void {
+  private isTweening(so: SceneObject): boolean {
+    return this.tweens.some((t) => t.so === so)
+  }
+
+  /**
+   * Follow card: top of the view, ~1 m out. It always keeps its height in the view (pitch follows
+   * smoothly) and only swings sideways once the head has turned past a dead zone.
+   */
+  private updateHud(dt: number): void {
     const ct = this.cam.getTransform()
     const o = ct.getWorldPosition()
-    const fwd = ct.getWorldRotation().multiplyVec3(new vec3(0, 0, -1))
-    const planeY = -SURFACE_DROP_CM
-    let hit: vec3
-    const flat = new vec3(fwd.x, 0, fwd.z)
-    const flatDir = flat.length > 0.001 ? flat.normalize() : new vec3(0, 0, -1)
-    if (fwd.y < -0.05) {
-      const t = (planeY - o.y) / fwd.y
-      hit = o.add(fwd.uniformScale(t))
+    const f = ct.getWorldRotation().multiplyVec3(new vec3(0, 0, -1))
+    const hl = Math.sqrt(f.x * f.x + f.z * f.z)
+    const camYaw = hl > 0.001 ? Math.atan2(f.x, -f.z) : this.hudYaw
+    const goalPitch = Math.atan2(f.y, hl) + deg(HUD_PITCH_DEG)
+    let dy = camYaw - this.hudYawGoal
+    while (dy > Math.PI) dy -= 2 * Math.PI
+    while (dy < -Math.PI) dy += 2 * Math.PI
+    if (!this.hudInit) {
+      this.hudInit = true
+      this.hudYaw = this.hudYawGoal = camYaw
+      this.hudPitch = goalPitch
     } else {
-      hit = o.add(flatDir.uniformScale(PLACE_DEFAULT_DIST))
+      if (Math.abs(dy) > deg(HUD_DEADZONE_DEG)) this.hudYawGoal = camYaw
+      const k = 1 - Math.exp(-dt * HUD_RATE)
+      let d = this.hudYawGoal - this.hudYaw
+      while (d > Math.PI) d -= 2 * Math.PI
+      while (d < -Math.PI) d += 2 * Math.PI
+      this.hudYaw += d * k
+      this.hudPitch += (goalPitch - this.hudPitch) * k
     }
-    // Clamp horizontal distance so the mat lands within reach.
-    const h = new vec3(hit.x - o.x, 0, hit.z - o.z)
-    const dist = Math.min(PLACE_MAX_DIST, Math.max(PLACE_MIN_DIST, h.length))
-    const hd = h.length > 0.001 ? h.normalize() : flatDir
-    const pos = new vec3(o.x + hd.x * dist, planeY, o.z + hd.z * dist)
-    const rt = this.reticle.getTransform()
-    rt.setWorldPosition(pos)
-    rt.setWorldRotation(quat.fromEulerAngles(0, Math.atan2(o.x - pos.x, o.z - pos.z), 0))
+    const dir = new vec3(Math.sin(this.hudYaw) * Math.cos(this.hudPitch), Math.sin(this.hudPitch),
+      -Math.cos(this.hudYaw) * Math.cos(this.hudPitch))
+    const t = this.hud.getTransform()
+    t.setWorldPosition(o.add(dir.uniformScale(HUD_DIST)))
+    t.setWorldRotation(facing(dir.uniformScale(-1)))
   }
 
   // ─── Test hooks ─────────────────────────────────────────────────────────
 
   getState(): FlatpackState {
-    const cur = this.step < STEPS.length ? STEPS[this.step] : null
+    const steps = this.product.steps
+    const building = this.phase === "build"
+    const cur = building && this.step < steps.length ? steps[this.step] : null
     const instr = this.instructionText ? this.instructionText.text : ""
+    const done = this.phase === "complete" && this.parts.length > 0
     return {
-      placed: this.placed,
+      phase: this.phase,
+      product: this.product.id,
+      productTitle: this.product.title,
+      placed: this.phase === "inventory" || this.phase === "build" || this.phase === "complete",
       step: this.step,
-      totalSteps: STEPS.length,
-      complete: this.placed && this.step >= STEPS.length,
+      totalSteps: steps.length,
+      complete: done,
       counterText: this.counterText.text,
       instructionText: instr,
       instructionWords: instr.trim().length ? instr.trim().split(/\s+/).length : 0,
-      ghostVisible: !!cur && this.placed && this.ghosts[this.step].isEnabledInHierarchy,
-      ghostType: cur ? cur.type : "",
+      ghostVisible: !!cur && this.ghosts[this.step].isEnabledInHierarchy,
+      ghostType: cur ? cur.letter : "",
       ghostPulseScale: this.ghostScale,
       arrowVisible: this.arrow.isEnabledInHierarchy,
-      trayVisible: this.tray.isEnabledInHierarchy,
-      reticleVisible: this.reticle.isEnabledInHierarchy,
+      trayVisible: this.parts.some((p) => !p.placed && p.so.isEnabledInHierarchy),
+      reticleVisible: this.phase === "splash" || this.phase === "chooser",
+      boxVisible: this.box.isEnabledInHierarchy,
+      boxLabelText: this.boxLabelName.text,
+      splashVisible: this.splash.isEnabledInHierarchy,
+      chooserVisible: this.chooser.isEnabledInHierarchy,
+      inventoryCardVisible: this.invCard.isEnabledInHierarchy,
+      scanCount: this.scanCount,
       mistakeVisible: this.hint.isEnabledInHierarchy,
       mistakeText: this.hintText.text,
       flashingPart: this.flashPart ? this.flashPart.name : "",
+      flashingTag: this.flashTag ? this.flashTag.letter : "",
+      pulsingTag: cur ? cur.letter : "",
       clickCount: this.clickCount,
       lastClickStep: this.lastClickStep,
       completionVisible: this.completeCard.isEnabledInHierarchy,
-      completionText: this.completeCard.isEnabledInHierarchy ? "Table assembled" : "",
-      totalTimeText: this.completeTime.text,
+      completionText: done ? `${this.product.short} assembled` : "",
+      completionCardText: this.completeText.text,
+      totalTimeText: this.completionTime,
       placedParts: this.parts.filter((p) => p.placed).map((p) => p.name),
     }
   }
 
-  /** World pose helpers for tests. */
+  /** What's in the box: one entry per letter. */
+  getInventory(): InventoryEntry[] {
+    return this.tags.map((t) => ({
+      letter: t.letter,
+      qty: this.remaining(t),
+      tagText: t.text.text,
+      tagVisible: t.so.isEnabledInHierarchy,
+      parts: this.parts.filter((p) => p.letter === t.letter).map((p) => p.name),
+    }))
+  }
+
+  getProductDef(id?: string): ProductDef {
+    return PRODUCTS.find((p) => p.id === (id ?? this.product.id)) as ProductDef
+  }
+
+  getPartNames(): string[] {
+    return this.parts.map((p) => p.name)
+  }
+
   getGhostWorldPosition(): vec3 {
-    return this.step < STEPS.length ? this.ghosts[this.step].getTransform().getWorldPosition() : vec3.zero()
+    return this.phase === "build" && this.step < this.ghosts.length
+      ? this.ghosts[this.step].getTransform().getWorldPosition() : vec3.zero()
   }
 
   getTargetWorldPosition(stepIndex: number): vec3 {
-    return this.buildRoot.getTransform().getWorldTransform().multiplyPoint(STEPS[stepIndex].pos)
+    return this.buildRoot.getTransform().getWorldTransform().multiplyPoint(this.product.steps[stepIndex].pos)
   }
 
   getPartWorldPosition(name: string): vec3 {
@@ -1024,32 +1724,44 @@ export class FlatpackController extends BaseScriptComponent {
   }
 
   getMatWorldPosition(): vec3 {
-    return this.matRoot.getTransform().getWorldPosition()
+    return this.areaRoot.getTransform().getWorldPosition()
   }
 
+  getBoxWorldPosition(): vec3 {
+    return this.box.getTransform().getWorldPosition()
+  }
+
+  getFloorY(): number {
+    return this.floorY
+  }
+
+  /** Centre of the parts still in the layout, in world space. */
   getTrayWorldPosition(): vec3 {
-    return this.tray.getTransform().getWorldPosition()
+    const left = this.parts.filter((p) => !p.placed)
+    if (!left.length) return this.layoutRoot.getTransform().getWorldPosition()
+    let s = vec3.zero()
+    for (const p of left) s = s.add(p.so.getTransform().getWorldPosition())
+    return s.uniformScale(1 / left.length)
   }
 
-  /** Tray position in the mat's frame: x < 0 means left of the mat centre as seen by the user. */
+  /** Layout centre in the area frame: x < 0 is left of the area centre as seen by the user. */
   getTrayInMatFrame(): vec3 {
-    return this.matRoot.getTransform().getInvertedWorldTransform().multiplyPoint(this.getTrayWorldPosition())
+    return this.areaRoot.getTransform().getInvertedWorldTransform().multiplyPoint(this.getTrayWorldPosition())
   }
-
 
   getCameraWorldPosition(): vec3 {
     return this.cam.getTransform().getWorldPosition()
   }
 
-  /** Build position in the mat's frame (x < 0 is the user's left). */
+  /** Build position in the area frame (x < 0 is the user's left). */
   getBuildInMatFrame(): vec3 {
-    return this.matRoot.getTransform().getInvertedWorldTransform()
+    return this.areaRoot.getTransform().getInvertedWorldTransform()
       .multiplyPoint(this.buildRoot.getTransform().getWorldPosition())
   }
 
   /**
-   * World-space bounding-box corners of the finished table (every ghost sits at a final part
-   * pose) and of every part still in the tray: what must fit in one field of view.
+   * World-space bounding-box corners of the finished piece (every ghost sits at a final part
+   * pose) and of every part still in the layout: what must fit in one field of view.
    */
   getLayoutPoints(): vec3[] {
     const out: vec3[] = []
@@ -1061,7 +1773,21 @@ export class FlatpackController extends BaseScriptComponent {
       }
     }
     for (const g of this.ghosts) corners(g.getComponent("Component.RenderMeshVisual") as RenderMeshVisual)
-    for (const p of this.parts) if (!p.placed) p.visuals.forEach(corners)
+    for (const p of this.parts) if (!p.placed) corners(p.visual)
     return out
+  }
+
+  // ─── Input wiring ───────────────────────────────────────────────────────
+
+  private bindInput(): void {
+    const li = this.boxLabel.getComponent(Interactable.getTypeName()) as Interactable
+    // Scan on release so the pinch completes before the label hides.
+    li.onTriggerEnd.add(() => this.scanBox())
+    try {
+      const hands = HandInputData.getInstance()
+      for (const h of ["left", "right"] as const) hands.getHand(h).onPinchDown.add(() => (this.lastPinchAt = this.clock))
+    } catch (e) {
+      // No hand tracking (e.g. mouse-only preview): poke presses then never count; rays still do.
+    }
   }
 }

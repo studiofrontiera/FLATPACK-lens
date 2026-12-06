@@ -13,19 +13,23 @@ export class CompletionScenario extends Scenario {
     await it.placeSurface()
     await sleep(1200) // let the clock run so total time is non-trivial
     for (let i = 0; i < 7; i++) await it.pressDone()
+    await sleep(1200) // the table turns over onto its legs, then the card appears
 
     const s = c.getState()
     expect(s.complete).toBe(true)
     expect(s.completionVisible).toBe(true)
     expect(s.completionText).toBe("Table assembled")
-    expect(/^Total time \d\d:\d\d$/.test(s.totalTimeText)).toBe(true)
-    expect(s.totalTimeText === "Total time 00:00").toBe(false)
-    // Ghost, arrow and tray hide; the assembled table (all 7 parts) stays.
+    expect(/^\d\d:\d\d$/.test(s.totalTimeText)).toBe(true)
+    expect(s.totalTimeText === "00:00").toBe(false)
+    // Card: product name + time, e.g. "Table assembled · 00:09".
+    expect(s.completionCardText).toBe(`Table assembled · ${s.totalTimeText}`)
+    // Ghost, arrow and the floor layout hide; the assembled table (all 7 parts) stays.
     expect(s.ghostVisible).toBe(false)
     expect(s.arrowVisible).toBe(false)
     expect(s.trayVisible).toBe(false)
     expect(s.placedParts.length).toBe(7)
     expect(findSceneObjectByName("FP_Build").isEnabledInHierarchy).toBe(true)
-    print(`[FLATPACK-LEAF] completion: ${s.totalTimeText}`)
+    expect(findSceneObjectByName("FP_BuildAnother").isEnabledInHierarchy).toBe(true)
+    print(`[FLATPACK-LEAF] completion: "${s.completionCardText}"`)
   }
 }
